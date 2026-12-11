@@ -5,6 +5,7 @@ import os
 import re
 import time
 from datetime import date, datetime
+from html import escape
 
 import bot
 import json
@@ -13,6 +14,8 @@ import socketio
 import requests
 import yaml
 from telegram.ext import ContextTypes
+
+from apple_accounts import apple_account_notice
 
 config = bot.config
 client = bot.client
@@ -911,13 +914,14 @@ async def sendMessage(data):
 
     if data["type"] == "text":
         flow = ['📠<b>消息推送</b>','']
-        flow.append(f"🧾<b>消息内容</b>：{data['content']}")
+        flow.append(f"🧾<b>消息内容</b>：{escape(data['content'])}")
 
+        apple_share_url = None
         result, autoreply = getKey(data["content"])
-        if result is True:
-            flow.append("")
-            flow.append(f"💡<b>自动回复</b>：{autoreply}")
-        elif openai is not None and session["enableAI"] is True:
+        if isinstance(autoreply, dict):
+            apple_share_url = autoreply["appleShareUrl"]
+            autoreply = f"{autoreply['message']}\n{apple_share_url}"
+        elif not result and openai is not None and session["enableAI"] is True:
             response = openai.chat.completions.create(
                 model="gpt-3.5-turbo",
                 messages=[
@@ -926,25 +930,18 @@ async def sendMessage(data):
                 ]
             )
             autoreply = response.choices[0].message.content
-            flow.append("")
-            flow.append(f"💡<b>自动回复</b>：{autoreply}")
-        
+
         if autoreply is not None:
-            query = {
-                "type": "text",
-                "content": autoreply,
-                "from": "operator",
-                "origin": "chat",
-                "user": {
-                    "nickname": '智能客服',
-                    "avatar": 'https://img.ixintu.com/download/jpg/20210125/8bff784c4e309db867d43785efde1daf_512_512.jpg'
-                }
-            }
-            client.website.send_message_in_conversation(websiteId, sessionId, query)
+            send_text_to_client(sessionId, autoreply)
+            flow.extend(["", f"💡<b>自动回复</b>：{escape(autoreply)}"])
+        if apple_share_url:
+            notice = await asyncio.to_thread(apple_account_notice, apple_share_url)
+            flow.extend(["", notice])
         await bot.send_message(
             groupId,
             '\n'.join(flow),
-            message_thread_id=session["topicId"]
+            message_thread_id=session["topicId"],
+            disable_web_page_preview=True if apple_share_url else None,
         )
     elif data["type"] == "file" and str(data["content"]["type"]).count("image") > 0:
         await bot.send_photo(
