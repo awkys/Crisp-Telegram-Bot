@@ -15,7 +15,7 @@ import requests
 import yaml
 from telegram.ext import ContextTypes
 
-from apple_accounts import apple_account_notice
+from apple_accounts import build_apple_reply, matches_apple_request
 
 config = bot.config
 client = bot.client
@@ -59,12 +59,13 @@ DEFAULT_RENEWAL_REMINDER_MESSAGE = (
 )
 
 def getKey(content: str):
-    if len(config["autoreply"]) > 0:
-        for x in config["autoreply"]:
-            keyword = x.split("|")
-            for key in keyword:
-                if key in content:
-                    return True, config["autoreply"][x]
+    for keywords, reply in config["autoreply"].items():
+        if isinstance(reply, dict) and "appleShareUrl" in reply:
+            matched = matches_apple_request(content, keywords)
+        else:
+            matched = any(key in content for key in keywords.split("|"))
+        if matched:
+            return True, reply
     return False, None
 
 def get_meta_value(data, aliases):
@@ -627,19 +628,15 @@ def format_time(value, zero_text="从未使用"):
     if value in (None, ""):
         return None
     if isinstance(value, (int, float)) or str(value).strip().isdigit():
-        timestamp = int(float(value))
-        if timestamp <= 0:
-            return zero_text
-        if timestamp > 10 ** 12:
-            timestamp = timestamp // 1000
-        return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
+        parsed = parse_datetime_value(value)
+        return parsed.strftime("%Y-%m-%d %H:%M:%S") if parsed and parsed != datetime.min else zero_text
     return str(value)
 
 def parse_datetime_value(value):
     if value in (None, ""):
         return None
     if isinstance(value, datetime):
-        return value
+        return value.astimezone().replace(tzinfo=None) if value.tzinfo else value
     if isinstance(value, date):
         return datetime(value.year, value.month, value.day, 23, 59, 59)
 
@@ -649,24 +646,22 @@ def parse_datetime_value(value):
     if text.startswith("0000-00-00"):
         return datetime.min
 
-    if text.isdigit():
-        timestamp = int(text)
-        if timestamp <= 0:
-            return datetime.min
-        if timestamp > 10 ** 12:
-            timestamp = timestamp // 1000
-        return datetime.fromtimestamp(timestamp)
+    try:
+        if text.isdigit() or isinstance(value, (int, float)):
+            timestamp = int(value)
+            if timestamp <= 0:
+                return datetime.min
+            if timestamp >= 10 ** 12:
+                timestamp = timestamp // 1000
+            return datetime.fromtimestamp(timestamp)
 
-    normalized_text = text.replace("T", " ").replace("Z", "").replace("/", "-")
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
-        try:
-            parsed = datetime.strptime(normalized_text[:19], fmt)
-            if fmt == "%Y-%m-%d":
-                parsed = datetime(parsed.year, parsed.month, parsed.day, 23, 59, 59)
-            return parsed
-        except ValueError:
-            continue
-    return None
+        text = text.replace("/", "-")
+        if re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}", text):
+            return datetime.strptime(text, "%Y-%m-%d").replace(hour=23, minute=59, second=59)
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return parsed.astimezone().replace(tzinfo=None) if parsed.tzinfo else parsed
+    except (ValueError, OverflowError, OSError):
+        return None
 
 def build_user_profile_from_crisp_data(data):
     total_traffic = get_meta_value(data, META_ALIASES["total_traffic"])
@@ -719,7 +714,7 @@ def get_remaining_traffic_bytes(profile):
 def get_profile_renewal_issues(profile):
     issues = []
     expired_at = parse_datetime_value(profile.get("expired_at"))
-    if expired_at is not None and expired_at < datetime.now():
+    if expired_at is not None and expired_at <= datetime.now():
         issues.append("套餐已过期")
 
     remaining_traffic = get_remaining_traffic_bytes(profile)
@@ -829,7 +824,10 @@ def build_session_info(sessionId, fallback_email=None):
     metas = client.website.get_conversation_metas(websiteId, sessionId)
     conversation = get_crisp_conversation(sessionId)
     visitor_location = build_visitor_location(conversation, metas)
-    email = normalize_email(fallback_email) or normalize_email(metas.get("email")) or extract_email_from_value(conversation)
+    contact_email = normalize_email(
+        metas.get("email") or (conversation.get("meta") or {}).get("email") or conversation.get("email")
+    )
+    email = normalize_email(fallback_email) or contact_email or extract_email_from_value(conversation)
     data = metas.get("data") or {}
     crisp_profile = build_user_profile_from_crisp_data(data)
     db_profiles = query_user_profiles_across_sites(email)
@@ -855,6 +853,7 @@ def build_session_info(sessionId, fallback_email=None):
     return {
         "message": message,
         "email": email,
+        "contact_email": contact_email,
         "db_profiles": db_profiles,
     }
 
@@ -871,7 +870,11 @@ async def createSession(data):
     if session is not None and message_email:
         session["email"] = message_email
 
-    session_info = build_session_info(sessionId, message_email or (session or {}).get("email"))
+    lookup_email = message_email or (session or {}).get("email")
+    if lookup_email and data.get("type") == "text" and isinstance(getKey(data["content"])[1], dict):
+        # A pasted Apple ID (including one from a previous message) is not the subscriber.
+        lookup_email = None
+    session_info = build_session_info(sessionId, lookup_email)
     metas = session_info["message"]
     if session is None:
         enableAI = False if openai is None else True
@@ -901,8 +904,30 @@ async def createSession(data):
         except Exception as error:
             print(error)
     maybe_send_renewal_reminder(sessionId, session, session_info["db_profiles"])
+    return session_info
 
-async def sendMessage(data):
+async def get_eligible_apple_reply(rule, session_info):
+    # Message text and fuzzy email matches are useful for support, not for granting access.
+    email = (session_info or {}).get("contact_email")
+    if not email:
+        return None, None
+    valid_until = datetime.min
+    for profile in session_info.get("db_profiles") or []:
+        if str(profile.get("email") or "").strip().lower() != email:
+            continue
+        expiry = parse_datetime_value(profile.get("expired_at"))
+        if expiry is not None:
+            valid_until = max(valid_until, expiry)
+
+    if valid_until <= datetime.now():
+        return None, None
+    reply = await asyncio.to_thread(build_apple_reply, rule)
+    # A subscription can expire while the share page is loading.
+    if valid_until <= datetime.now():
+        return None, None
+    return reply
+
+async def sendMessage(data, session_info=None):
     bot = callbackContext.bot
     botData = callbackContext.bot_data
     sessionId = data["session_id"]
@@ -916,11 +941,12 @@ async def sendMessage(data):
         flow = ['📠<b>消息推送</b>','']
         flow.append(f"🧾<b>消息内容</b>：{escape(data['content'])}")
 
-        apple_share_url = None
+        telegram_preview = None
         result, autoreply = getKey(data["content"])
         if isinstance(autoreply, dict):
-            apple_share_url = autoreply["appleShareUrl"]
-            autoreply = f"{autoreply['message']}\n{apple_share_url}"
+            autoreply, telegram_preview = await get_eligible_apple_reply(autoreply, session_info)
+            if autoreply is None:
+                flow.extend(["", "🍎 未查到与会话邮箱匹配的有效套餐，未发送苹果账号。"])
         elif not result and openai is not None and session["enableAI"] is True:
             response = openai.chat.completions.create(
                 model="gpt-3.5-turbo",
@@ -933,15 +959,12 @@ async def sendMessage(data):
 
         if autoreply is not None:
             send_text_to_client(sessionId, autoreply)
-            flow.extend(["", f"💡<b>自动回复</b>：{escape(autoreply)}"])
-        if apple_share_url:
-            notice = await asyncio.to_thread(apple_account_notice, apple_share_url)
-            flow.extend(["", notice])
+            flow.extend(["", f"💡<b>自动回复</b>：{telegram_preview or escape(autoreply)}"])
         await bot.send_message(
             groupId,
             '\n'.join(flow),
             message_thread_id=session["topicId"],
-            disable_web_page_preview=True if apple_share_url else None,
+            disable_web_page_preview=True if telegram_preview else None,
         )
     elif data["type"] == "file" and str(data["content"]["type"]).count("image") > 0:
         await bot.send_photo(
@@ -979,8 +1002,8 @@ async def disconnect():
 async def messageForward(data):
     if data["website_id"] != websiteId:
         return
-    await createSession(data)
-    await sendMessage(data)
+    session_info = await createSession(data)
+    await sendMessage(data, session_info)
 
 @sio.on("session:set_data")
 async def sessionDataForward(data):

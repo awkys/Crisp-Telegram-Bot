@@ -92,9 +92,9 @@ renewalReminder:
 
 autoreply:
   # 自动关键词回复，你可以复制成多行，每个关键词用 `|` 隔开即可，在 `:` 后输入自动回复内容
-  # 客户收到文案和链接，随机选中的正常账号和密码仅发到对应的 Telegram 客服话题。
-  "苹果账号|苹果帐号|苹果ID|苹果id|Apple ID|apple id|AppleID|appleid|美区id|美区ID|海外账号|未知错误|验证失败|无法登录app store|无法登录App Store|无法登录 App Store|无法登录 app store|登不上|登陆不上":
-    message: 你好，苹果最近风控严重，登录以下网站的苹果账号，下载小火箭后立即退出
+  # 仅在数据库确认会话邮箱有未过期套餐时读取分享页，向客户和客服发送同一组正常账号和密码。
+  "苹果账号|苹果帐号|苹果账户|苹果ID|Apple ID|AppleID|美区ID|美区账号|美区帐号|海外账号|未知错误|验证失败|无法登录App Store|无法登录 App Store|App Store无法登录|App Store 无法登录|登不上|登陆不上":
+    message: 你好，苹果最近风控严重，请仅在 App Store 登录以下苹果账号，下载小火箭后立即退出。
     appleShareUrl: https://6aefv.sha.cx/4ac59a5d321ad56857b48bfc197093e0
 
   "在吗|你好|您好": |
