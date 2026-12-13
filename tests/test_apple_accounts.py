@@ -166,6 +166,9 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
         await self.handler.sendMessage(self.message, dict(self.info, db_profiles=[
             dict(self.active, email="other-" + self.email),
         ]))
+        await self.handler.sendMessage(self.message, dict(self.info, db_profiles=[
+            dict(self.active, site="mm", account_expired_at=None),
+        ]))
         get.assert_not_called()
         self.crisp.assert_not_called()
 
@@ -284,9 +287,10 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
 
     @patch("apple_accounts.requests.get")
     async def test_other_keywords_do_not_fetch_accounts(self, get):
-        customer, staff = await self.send("iPhone 怎么用小火箭")
-        self.assertIn("教程", customer)
-        self.assertNotIn("苹果账号", staff)
+        for phrase in ("iPhone 怎么用小火箭", "iPhone 在 App Store 怎么安装小火箭"):
+            customer, staff = await self.send(phrase)
+            self.assertIn("教程", customer)
+            self.assertNotIn("苹果账号", staff)
         get.assert_not_called()
 
     @patch("apple_accounts.requests.get")
@@ -305,9 +309,15 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
             "验证失败",
             "您好，验证失败！",
             "還有別的 Ａｐｐｌｅ 帳號嗎？",
+            "我登陆不了你们的商店ID",
+            "ios app store账号显示异常",
+            "有没有新的app store 美国账号？",
+            "苹果id现在都异常了咋回事",
         )
         get.return_value.text = share_page([{"status": 1, "username": "demo", "password": "example"}])
-        expired = dict(self.active, expired_at="2000-01-01")
+        active_mm = dict(self.active, site="mm", expired_at="2000-01-01",
+                         account_expired_at=self.active["expired_at"])
+        expired_mm = dict(self.active, site="mm", account_expired_at="2000-01-01")
         self.handler.config["renewalReminder"]["enabled"] = False
         with patch.object(self.handler, "query_user_profiles_across_sites") as lookup:
             for filename in ("config.yml", "config.yml.example"):
@@ -317,7 +327,7 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
                         event = dict(self.message, content=phrase)
                         self.crisp.reset_mock()
                         get.reset_mock()
-                        lookup.return_value = [self.active]
+                        lookup.return_value = [active_mm]
                         await self.handler.messageForward(event)
                         get.assert_called_once()
                         self.crisp.assert_called_once()
@@ -326,7 +336,7 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
 
                         self.crisp.reset_mock()
                         get.reset_mock()
-                        lookup.return_value = [expired]
+                        lookup.return_value = [expired_mm]
                         await self.handler.messageForward(event)
                         get.assert_not_called()
                         self.crisp.assert_not_called()

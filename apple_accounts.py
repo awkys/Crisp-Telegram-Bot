@@ -12,7 +12,11 @@ GENERIC_KEYWORDS = set(
     "锁定|登不|id|被锁|中国区|禁用|失效|登陆|备用|异常|登不上|登陆不上|未知错误|验证失败".split("|")
 )
 APPLE_CONTEXT = re.compile(r"苹果|美区|海外账号|apple\s*id|app\s*store|小火箭|shadowrocket", re.I)
-APPLE_ACCOUNT_REFERENCE = re.compile(r"(?:apple|苹果)\s*(?:id|账号|账户)")
+APPLE_ACCOUNT_REFERENCE = re.compile(
+    r"(?:apple|苹果)\s*(?:id|账号|账户)"
+    r"|商店\s*id"
+    r"|app\s*store\s*(?:的\s*)?(?:(?:美国区?|美区|外区|非国区|海外)\s*(?:的\s*)?)?(?:id|账号|账户)"
+)
 ACCOUNT_FOLLOW_UP = re.compile(
     r"(?:(?:这|那)?(?:[一二两三四五六七八九十几\d]+个|些))?"
     r"(?:共享)?(?:账号|号)都(?:这样|用不了|不能用|不行)了*"

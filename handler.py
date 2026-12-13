@@ -713,13 +713,13 @@ def get_remaining_traffic_bytes(profile):
         return None
     return total_traffic - used_traffic
 
-def get_renewal_expiry(profile):
+def get_account_expiry(profile):
     # In SSPanel, a missing account date leaves the account's status unknown.
     return profile.get("account_expired_at", profile.get("expired_at"))
 
 def get_profile_renewal_issues(profile):
     issues = []
-    expired_at = parse_datetime_value(get_renewal_expiry(profile))
+    expired_at = parse_datetime_value(get_account_expiry(profile))
     if expired_at is not None and datetime.min < expired_at <= datetime.now():
         issues.append("套餐已过期")
 
@@ -731,7 +731,7 @@ def get_profile_renewal_issues(profile):
 def append_profile_lines(flow, profile, include_site=True):
     site = profile.get("site")
     plan = profile.get("plan")
-    expired_at = format_time(profile.get("expired_at"), zero_text="未设置")
+    expired_at = format_time(get_account_expiry(profile), zero_text="未设置")
     remaining_traffic = get_remaining_traffic(profile)
     last_used_at = format_time(profile.get("last_used_at") or profile.get("last_login_at"), zero_text="从未使用")
 
@@ -768,7 +768,7 @@ def build_renewal_reminder_message(profile, issues):
         "website": get_renewal_website(profile),
         "email": profile.get("email") or "",
         "plan": profile.get("plan") or "",
-        "expired_at": format_time(get_renewal_expiry(profile), zero_text="未设置") or "",
+        "expired_at": format_time(get_account_expiry(profile), zero_text="未设置") or "",
         "remaining_traffic": get_remaining_traffic(profile) or "",
     }
     try:
@@ -802,7 +802,7 @@ def maybe_send_renewal_reminder(session_id, session, session_info):
     ]
     checked_at = datetime.now()
     for profile in profiles:
-        expires_at = parse_datetime_value(get_renewal_expiry(profile))
+        expires_at = parse_datetime_value(get_account_expiry(profile))
         if expires_at is not None and expires_at > checked_at:
             return
 
@@ -833,7 +833,7 @@ def maybe_send_renewal_reminder(session_id, session, session_info):
                 session_id,
                 profile.get("site"),
                 mask_email(profile.get("email")),
-                get_renewal_expiry(profile),
+                get_account_expiry(profile),
                 "、".join(issues),
             )
         except Exception as error:
@@ -934,7 +934,7 @@ async def get_eligible_apple_reply(rule, session_info):
     for profile in session_info.get("db_profiles") or []:
         if str(profile.get("email") or "").strip().lower() != email:
             continue
-        expiry = parse_datetime_value(profile.get("expired_at"))
+        expiry = parse_datetime_value(get_account_expiry(profile))
         if expiry is not None:
             valid_until = max(valid_until, expiry)
 
