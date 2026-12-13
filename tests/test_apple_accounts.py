@@ -28,9 +28,14 @@ class AppleAccountTests(unittest.TestCase):
             {"status": 1, "username": "first", "password": "a"},
             {"status": "1", "username": "second", "password": "b"},
         ]
-        with patch("apple_accounts.random.choice", side_effect=lambda pool: pool[-1]) as choose:
-            self.assertEqual(pick_apple_account(share_page(records)), ("second", "b"))
-            choose.assert_called_once_with([("first", "a"), ("second", "b")])
+        pages = (
+            share_page(records),
+            f'<script type="application/json" id="payload">{json.dumps(records)}</script>',
+        )
+        for page in pages:
+            with patch("apple_accounts.random.choice", side_effect=lambda pool: pool[-1]) as choose:
+                self.assertEqual(pick_apple_account(page), ("second", "b"))
+                choose.assert_called_once_with([("first", "a"), ("second", "b")])
 
 
 class ReplyTests(unittest.IsolatedAsyncioTestCase):
@@ -222,11 +227,54 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("苹果账号", staff)
         get.assert_not_called()
 
+    @patch("apple_accounts.requests.get")
+    async def test_reported_apple_phrases_reply_for_active_subscriptions(self, get):
+        phrases = (
+            "我说下载软件需要的外区apple帐号被锁定了我登不上去",
+            "三个账号都这样",
+            "你好 那些共享号都用不了了",
+            "这几个号都用不了了",
+            "需要一个apple id",
+            "需要苹果ID",
+            "非国区的苹果ID登陆不上",
+            "显示输入appleid密码",
+            "提供的苹果账号密码一直登陆不上去",
+            "还有别的账号吗",
+            "验证失败",
+            "您好，验证失败！",
+            "還有別的 Ａｐｐｌｅ 帳號嗎？",
+        )
+        get.return_value.text = share_page([{"status": 1, "username": "demo", "password": "example"}])
+        expired = dict(self.active, expired_at="2000-01-01")
+        self.handler.config["renewalReminder"]["enabled"] = False
+        with patch.object(self.handler, "query_user_profiles_across_sites") as lookup:
+            for filename in ("config.yml", "config.yml.example"):
+                self.load_rules(filename)
+                for phrase in phrases:
+                    with self.subTest(config=filename, phrase=phrase):
+                        event = dict(self.message, content=phrase)
+                        self.crisp.reset_mock()
+                        get.reset_mock()
+                        lookup.return_value = [self.active]
+                        await self.handler.messageForward(event)
+                        get.assert_called_once()
+                        self.crisp.assert_called_once()
+                        reply = self.crisp.call_args.args[2]["content"]
+                        self.assertIn("账号：demo\n密码：example", reply)
+
+                        self.crisp.reset_mock()
+                        get.reset_mock()
+                        lookup.return_value = [expired]
+                        await self.handler.messageForward(event)
+                        get.assert_not_called()
+                        self.crisp.assert_not_called()
+
     def test_ambiguous_old_rules_require_apple_context(self):
         rules = self.handler.config["autoreply"]
         apple_rule = self.handler.getKey("苹果账号")[1]
         rules["锁定|登不|id|被锁|中国区|禁用|失效|登陆|备用|异常"] = apple_rule
-        for message in ("订单id是多少", "网站异常", "官网登不上", "支付验证失败", "邮箱验证失败"):
+        for message in ("订单id是多少", "网站异常", "官网登不上", "支付验证失败", "邮箱验证失败",
+                        "你好，邮箱验证失败", "我的网站账号都用不了了"):
             self.assertIsNot(self.handler.getKey(message)[1], apple_rule, message)
         for message in ("美区Id用不了", "验证失败", "App Store 出现未知错误", "APPLE ID 被锁"):
             self.assertIs(self.handler.getKey(message)[1], apple_rule, message)
