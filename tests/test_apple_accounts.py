@@ -93,6 +93,48 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
         self.handler.openai.chat.completions.create.assert_not_called()
         get.assert_not_called()
 
+    async def test_any_site_with_unexpired_account_suppresses_renewal_reminders(self):
+        expired = dict(self.active, site="old", expired_at="2000-01-01", remaining_traffic=0)
+        active = dict(self.active, site="mm", email=self.email.upper(), remaining_traffic=0)
+        event = dict(self.message, content="麻烦帮我看一下")
+        with patch.object(self.handler, "query_user_profiles_across_sites", return_value=[expired, active]):
+            await self.handler.messageForward(event)
+            await self.handler.sessionDataForward(event)
+        self.crisp.assert_not_called()
+        self.assertNotIn("renewalReminderSentAt", self.handler.callbackContext.bot_data["session"])
+
+        unrelated = dict(active, email="other-" + self.email)
+        with patch.object(self.handler, "query_user_profiles_across_sites", return_value=[expired, unrelated]):
+            await self.handler.messageForward(event)
+        self.crisp.assert_called_once()
+        self.assertIn("套餐已过期", self.crisp.call_args.args[2]["content"])
+
+    async def test_sspanel_renewal_reminder_uses_account_expiry(self):
+        cursor = Mock()
+        cursor.fetchone.return_value = {
+            "email": self.email,
+            "expired_at": datetime.now() - timedelta(days=7),
+            "account_expired_at": datetime.now() + timedelta(days=24),
+        }
+        cols = dict.fromkeys(("email", "class_expire", "expire_in"))
+        with patch.object(self.handler, "get_table_columns", return_value=cols):
+            profile = self.handler.query_metron_user(cursor, {"name": "mm"}, self.email)
+        sql = cursor.execute.call_args.args[0]
+        self.assertIn("`class_expire` AS `expired_at`", sql)
+        self.assertIn("`expire_in` AS `account_expired_at`", sql)
+
+        event = dict(self.message, content="麻烦帮我看一下")
+        with patch.object(self.handler, "query_user_profiles_across_sites", return_value=[profile]):
+            await self.handler.messageForward(event)
+            self.crisp.assert_not_called()
+
+            expired_at = datetime.now().replace(microsecond=0) - timedelta(days=1)
+            profile["account_expired_at"] = expired_at
+            self.handler.config["renewalReminder"]["message"] = "{site} {reason} {expired_at}"
+            await self.handler.messageForward(event)
+        self.crisp.assert_called_once()
+        self.assertEqual(self.crisp.call_args.args[2]["content"], f"mm 套餐已过期 {expired_at}")
+
     @patch("apple_accounts.requests.get")
     async def test_no_verified_expiry_never_fetches_or_sends(self, get):
         for value in (None, "", 0, int(time.time()), "0000-00-00", "not a date", 10**30):

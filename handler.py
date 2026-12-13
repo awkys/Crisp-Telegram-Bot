@@ -392,6 +392,7 @@ def query_metron_user(cursor, site_config, email):
         "email": first_existing_column(columns, ("email",)),
         "plan": first_existing_column(columns, ("plan", "class")),
         "expired_at": first_existing_column(columns, ("class_expire", "expire_in", "expired_at")),
+        "account_expired_at": first_existing_column(columns, ("expire_in",)),
         "transfer_enable": first_existing_column(columns, ("transfer_enable",)),
         "upload": first_existing_column(columns, ("u", "upload")),
         "download": first_existing_column(columns, ("d", "download")),
@@ -447,6 +448,7 @@ def query_metron_user(cursor, site_config, email):
         "email": row.get("email") or normalized_email,
         "plan": row.get("plan"),
         "expired_at": row.get("expired_at"),
+        "account_expired_at": row.get("account_expired_at"),
         "total_traffic": row.get("transfer_enable"),
         "used_traffic": (row.get("upload") or 0) + (row.get("download") or 0),
         "last_used_at": last_used_at or row.get("last_used_at"),
@@ -711,9 +713,16 @@ def get_remaining_traffic_bytes(profile):
         return None
     return total_traffic - used_traffic
 
+def get_renewal_expiry(profile):
+    # SSPanel's user lookup reports account expiry as expire_in.
+    account_expiry = profile.get("account_expired_at")
+    if account_expiry not in (None, ""):
+        return account_expiry
+    return profile.get("expired_at")
+
 def get_profile_renewal_issues(profile):
     issues = []
-    expired_at = parse_datetime_value(profile.get("expired_at"))
+    expired_at = parse_datetime_value(get_renewal_expiry(profile))
     if expired_at is not None and expired_at <= datetime.now():
         issues.append("套餐已过期")
 
@@ -762,7 +771,7 @@ def build_renewal_reminder_message(profile, issues):
         "website": get_renewal_website(profile),
         "email": profile.get("email") or "",
         "plan": profile.get("plan") or "",
-        "expired_at": format_time(profile.get("expired_at"), zero_text="未设置") or "",
+        "expired_at": format_time(get_renewal_expiry(profile), zero_text="未设置") or "",
         "remaining_traffic": get_remaining_traffic(profile) or "",
     }
     try:
@@ -784,10 +793,21 @@ def send_text_to_client(session_id, content, nickname="智能客服"):
     }
     client.website.send_message_in_conversation(websiteId, session_id, query)
 
-def maybe_send_renewal_reminder(session_id, session, profiles):
+def maybe_send_renewal_reminder(session_id, session, session_info):
     reminder_config = get_renewal_reminder_config()
     if reminder_config.get("enabled", True) is False:
         return
+
+    email = session_info["email"]
+    profiles = [
+        profile for profile in session_info["db_profiles"]
+        if email and str(profile.get("email") or "").strip().lower() == email
+    ]
+    checked_at = datetime.now()
+    for profile in profiles:
+        expires_at = parse_datetime_value(get_renewal_expiry(profile))
+        if expires_at is not None and expires_at > checked_at:
+            return
 
     cooldown_seconds = int(reminder_config.get("cooldownSeconds", 86400))
     sent_at = session.setdefault("renewalReminderSentAt", {})
@@ -903,7 +923,7 @@ async def createSession(data):
             )
         except Exception as error:
             print(error)
-    maybe_send_renewal_reminder(sessionId, session, session_info["db_profiles"])
+    maybe_send_renewal_reminder(sessionId, session, session_info)
     return session_info
 
 async def get_eligible_apple_reply(rule, session_info):
@@ -1036,7 +1056,7 @@ async def sessionDataForward(data):
             session["messageId"],
             reply_markup=changeButton(sessionId, session.get("enableAI", False))
         )
-        maybe_send_renewal_reminder(sessionId, session, session_info["db_profiles"])
+        maybe_send_renewal_reminder(sessionId, session, session_info)
     except Exception as error:
         logging.warning("刷新 Telegram 会话信息失败 session=%s: %s", sessionId, error)
 
