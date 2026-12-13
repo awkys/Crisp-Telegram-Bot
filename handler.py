@@ -392,7 +392,7 @@ def query_metron_user(cursor, site_config, email):
         "email": first_existing_column(columns, ("email",)),
         "plan": first_existing_column(columns, ("plan", "class")),
         "expired_at": first_existing_column(columns, ("class_expire", "expire_in", "expired_at")),
-        "account_expired_at": first_existing_column(columns, ("expire_in",)),
+        "account_expired_at": first_existing_column(columns, ("expire_in", "expired_at")),
         "transfer_enable": first_existing_column(columns, ("transfer_enable",)),
         "upload": first_existing_column(columns, ("u", "upload")),
         "download": first_existing_column(columns, ("d", "download")),
@@ -714,16 +714,13 @@ def get_remaining_traffic_bytes(profile):
     return total_traffic - used_traffic
 
 def get_renewal_expiry(profile):
-    # SSPanel's user lookup reports account expiry as expire_in.
-    account_expiry = profile.get("account_expired_at")
-    if account_expiry not in (None, ""):
-        return account_expiry
-    return profile.get("expired_at")
+    # In SSPanel, a missing account date leaves the account's status unknown.
+    return profile.get("account_expired_at", profile.get("expired_at"))
 
 def get_profile_renewal_issues(profile):
     issues = []
     expired_at = parse_datetime_value(get_renewal_expiry(profile))
-    if expired_at is not None and expired_at <= datetime.now():
+    if expired_at is not None and datetime.min < expired_at <= datetime.now():
         issues.append("套餐已过期")
 
     remaining_traffic = get_remaining_traffic_bytes(profile)
@@ -832,9 +829,11 @@ def maybe_send_renewal_reminder(session_id, session, session_info):
             send_text_to_client(session_id, message)
             sent_at[reminder_key] = now
             logging.info(
-                "已发送续费提醒 session=%s site=%s reason=%s",
+                "已发送续费提醒 session=%s site=%s email=%s expiry=%s reason=%s",
                 session_id,
                 profile.get("site"),
+                mask_email(profile.get("email")),
+                get_renewal_expiry(profile),
                 "、".join(issues),
             )
         except Exception as error:
@@ -847,7 +846,7 @@ def build_session_info(sessionId, fallback_email=None):
     contact_email = normalize_email(
         metas.get("email") or (conversation.get("meta") or {}).get("email") or conversation.get("email")
     )
-    email = normalize_email(fallback_email) or contact_email or extract_email_from_value(conversation)
+    email = contact_email or normalize_email(fallback_email) or extract_email_from_value(conversation)
     data = metas.get("data") or {}
     crisp_profile = build_user_profile_from_crisp_data(data)
     db_profiles = query_user_profiles_across_sites(email)

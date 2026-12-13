@@ -135,6 +135,26 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
         self.crisp.assert_called_once()
         self.assertEqual(self.crisp.call_args.args[2]["content"], f"mm 套餐已过期 {expired_at}")
 
+    async def test_missing_sspanel_account_expiry_does_not_use_class_expiry(self):
+        profile = dict(self.active, site="mm", expired_at="2000-01-01", remaining_traffic="94.83 GB")
+        event = dict(self.message, content="麻烦帮我看一下")
+        with patch.object(self.handler, "query_user_profiles_across_sites", return_value=[profile]):
+            for value in (None, "", 0, "0000-00-00 00:00:00", "invalid"):
+                with self.subTest(account_expiry=value):
+                    profile["account_expired_at"] = value
+                    await self.handler.messageForward(event)
+                    self.crisp.assert_not_called()
+
+    async def test_reminder_prefers_contact_email_over_pasted_email(self):
+        wrong_profile = dict(self.active, email="other@example.com", site="mm", expired_at="2000-01-01")
+        event = dict(self.message, content="请帮我看一下 other@example.com")
+        with patch.object(self.handler, "query_user_profiles_across_sites") as lookup:
+            lookup.side_effect = lambda email: [self.active] if email == self.email else [wrong_profile]
+            await self.handler.messageForward(event)
+            await self.handler.sessionDataForward(event)
+            self.assertEqual([call.args[0] for call in lookup.call_args_list], [self.email, self.email])
+        self.crisp.assert_not_called()
+
     @patch("apple_accounts.requests.get")
     async def test_no_verified_expiry_never_fetches_or_sends(self, get):
         for value in (None, "", 0, int(time.time()), "0000-00-00", "not a date", 10**30):
