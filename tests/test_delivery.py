@@ -82,15 +82,16 @@ class DeliveryTests(BotTestCase):
         self.crisp.assert_called_once()
         self.telegram.send_message.assert_awaited_once()
 
-    @patch("apple_accounts.requests.get")
-    async def test_profile_outage_never_grants_access_and_preserves_forwarding(self, get):
+    @patch("requests.sessions.Session.request")
+    async def test_profile_outage_preserves_tutorial_and_forwarding(self, get):
         self.website.get_conversation_metas.side_effect = TimeoutError()
         with self.assertLogs(level="WARNING"):
             await self.handler.messageForward(self.event(1, "苹果账号"))
         get.assert_not_called()
-        self.crisp.assert_not_called()
+        self.crisp.assert_called_once()
         self.telegram.send_message.assert_awaited_once()
-        self.assertIn("未发送苹果账号", self.telegram.send_message.await_args.args[1])
+        self.assertIn("刷新教程页面", self.crisp.call_args.args[2]["content"])
+        self.assertIn("每30分钟自动更新一次", self.telegram.send_message.await_args.args[1])
 
     async def test_image_question_uses_recent_image_without_storing_url(self):
         event = dict(self.message, type="file", content={"type": "image/png", "url": "private-url"})

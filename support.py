@@ -4,12 +4,12 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional
 from unicodedata import normalize
 
 import yaml
 
-from apple_accounts import matches_apple_request
+from apple_accounts import APPLE_REPLY, STORE_SAFETY, TUTORIAL_STEPS, UPDATE_NOTICE, matches_apple_request
 
 
 MANUAL_PAUSE_SECONDS = 600
@@ -73,7 +73,7 @@ def context_topic(now, last_topic, sent, manual_until, staff_topic=None):
 @dataclass(frozen=True)
 class Reply:
     topic: str
-    content: Optional[Union[str, dict]]
+    content: Optional[str]
     check_renewal: bool = False
     handoff: bool = False
     silent: bool = False
@@ -111,8 +111,7 @@ def compact(text):
 
 DOWNLOAD_ACCOUNT = r"(?:账[号户]和?密码|(?:苹果|美区|apple|appstore|商店|共享|外区|下载)(?:id|账[号户])|账户登录下载)"
 
-# These cases take precedence even when the message mentions an Apple ID.
-# A login alert, for example, must never cause another account to be sent.
+# Keep security, order and account-access questions ahead of general tutorial advice.
 PRIORITY = (
     ("退款", r"退款|退费|退订|取消订单|退钱|费用退回|麻烦退回",
      "退款或取消订单需要人工核实。请提供购买网站、订单号、付款时间和退款原因。截图请遮挡支付信息，处理结果以对应网站核实为准。"),
@@ -124,7 +123,7 @@ PRIORITY = (
     ("下载账号入口", r"(?<!有)(?:没有|没看到|找不到|看不[见到]|不显示|没显示|哪里看|在哪(?!儿?买)|怎么看).{0,10}" + DOWNLOAD_ACCOUNT
      + "|" + DOWNLOAD_ACCOUNT + r".{0,12}(?:(?:在哪|哪里)(?!儿?买)|看不[见到]|找不到|不显示|没显示|没有了)"
      r"|(?:购买|买了|充值|付费|买套餐|开通).{0,18}(?:显示|看[到见]|提供).{0,8}(?:账号|密码|id)|^苹果商店账号[?。!]*$",
-     "如果您找的是下载用的账号和密码，请用购买套餐的邮箱登录原网站。套餐生效后，刷新首页，下拉打开「使用教程」里的 iOS 教程查看。已购买仍看不到，请发网站域名和打码后的页面截图，无需重复购买。如果忘了网站登录密码，请在登录页点「忘记密码」。"),
+     f"如果您找的是下载用的苹果账号，付费开通套餐后，请登录原网站，刷新首页，下拉打开「使用教程」里的 iOS 教程，刷新教程页面即可查看。{UPDATE_NOTICE}已付费仍看不到，请发网站域名和打码后的页面截图，无需重复购买。"),
     ("邀请返佣", r"邀请.{0,16}(?:充值|金额|奖励)|返佣|返现",
      "请在原网站的邀请记录中核对订单状态和结算时间。若已确认金额与可用金额不一致，请发网站名称和打码后的记录截图，工作人员会按该站规则核实。"),
     ("付款未生效", r"[未没不]到[账帐](?!号|户)|重复(?:扣款|付款|支付)|扣[款钱]了"
@@ -160,11 +159,16 @@ def follow_up(text, topic, recent_image):
     ):
         return Reply("截图核实", "已收到截图，我会请工作人员结合前面的消息核实。请勿补发密码、验证码或订阅链接。", handoff=True)
 
-    if topic in {"下载账号入口", "购买后查看"}:
-        if re.fullmatch(r"(?:我)?(?:还没|没|还没有|没有)(?:买|购买|开通|付款)?(?:过|套餐|会员)?", short):
-            return Reply("开通前查看", "如果还没开通套餐，教程里可能暂时不显示下载账号。请先在原网站查看套餐说明，确认支持您的设备再决定是否购买。网站登录请使用您自己的注册邮箱。")
-        if re.fullmatch(r"(?:我)?(?:已经|刚刚?|已)?(?:买|购买|付费|付款|开通|续费|充值)(?:了|过)?(?:套餐|会员)?了?", short):
-            return Reply("购买后查看", "已经购买就不用再付款了。请核对登录邮箱和订单邮箱是否一致，再刷新原网站的 iOS 教程。若订单已生效但仍看不到下载账号，请发网站域名和打码后的教程截图。")
+    if topic in {"苹果账号", "下载账号入口", "购买后查看", "开通前查看", "账号切换", "下载方式核对", "商店登录", "账号更新时间"}:
+        if re.fullmatch(
+            r"(?:那|请问)?(?:苹果账号|苹果id|appleid|账号|密码|它)?(?:每隔?|隔)?(?:多久|多长时间|什么时候|几分钟)"
+            r"(?:会|才)?(?:自动)?(?:换|更新|刷新|更换)(?:一次|的|吗)?", short
+        ):
+            return Reply("账号更新时间", f"{UPDATE_NOTICE}付费开通套餐后，刷新原网站的 iOS 教程页面即可查看最新账号。")
+        if re.fullmatch(r"(?:我)?(?:还没|没|还没有|没有)(?:买|购买|开通|付款|付费|支付)?(?:过|套餐|会员)?", short):
+            return Reply("开通前查看", f"请先确认套餐支持您的设备。{TUTORIAL_STEPS}{UPDATE_NOTICE}")
+        if re.fullmatch(r"(?:我)?(?:已经|刚刚?|已)?(?:买|购买|付费|付款|支付|开通|续费|充值)(?:了|过)?(?:套餐|会员)?了?", short):
+            return Reply("购买后查看", f"已付费无需重复购买。请核对登录邮箱和订单邮箱是否一致，再刷新原网站「使用教程」里的 iOS 教程页面。{UPDATE_NOTICE}若订单已生效但仍看不到账号，请发网站域名和打码后的教程截图。")
         if re.search(r"还是没有|还是看不到|仍然没有|还[是]?找不到|刷新.{0,6}(?:没|不)|依然没有", short):
             return Reply("账号入口核实", "请先别重复购买。请发原网站域名和打码后的教程页面截图，工作人员会核对订单生效情况和账号入口。请遮挡账号、密码和订阅地址。", handoff=True)
 
@@ -239,7 +243,7 @@ def case_follow_up(short, previous, recent_image):
     if previous in {"苹果账号", "苹果", "商店登录", "账号切换", "登录排查", "商店下载费用", "验证码"} and re.fullmatch(
         r"共享的|id|还有其他的了吗|有没有新的|这个不行|[一二两三四五六七八九十\d]+个|还有(?:小)?火箭的有效期", short
     ):
-        return Reply("下载方式核对", "请在原购买网站刷新 iOS 教程，核对当前下载方式和页面说明。若多个账号都不可用，请先停止重复登录，发打码后的报错提示。不要把密码或安全码发到聊天里。")
+        return Reply("下载方式核对", f"{TUTORIAL_STEPS}{UPDATE_NOTICE}若多个账号都不可用，请先停止重复登录，发打码后的报错提示。不要把密码或安全码发到聊天里。")
     if previous in {"登录提醒", "商店退出", "人工账号排查", "苹果"} and re.search(
         r"从.{0,6}开始弹|不知道是不是封了|账号密码在手机上登录|一直显示这个", short
     ):
@@ -374,7 +378,7 @@ def supplemental_reply(text, previous, recent_image):
 
 
 def route(content, rules, previous_topic=None, recent_image=False):
-    """Select at most one response. A previous topic never grants account access."""
+    """Select at most one local text response."""
     text = compact(content)
     details = detail_only(text, previous_topic)
     if details:
@@ -385,6 +389,10 @@ def route(content, rules, previous_topic=None, recent_image=False):
 
     for topic, pattern, message in PRIORITY:
         if re.search(pattern, text):
+            if topic == "付款未生效" and re.search(
+                r"(?:苹果账号|苹果id|appleid|共享账号|美区账号|下载账号).{0,5}(?:没|未|不)(?:更新|显示|刷新)", text
+            ):
+                return Reply("下载账号入口", APPLE_REPLY)
             return Reply(topic, message)
 
     if PASSWORD.search(text) and not STORE.search(text) and "解压" not in text and "压缩包" not in text:
@@ -407,12 +415,14 @@ def route(content, rules, previous_topic=None, recent_image=False):
     } and re.fullmatch(r"(?:还是|提示|显示)?(?:验证失败|未知错误)[!。?]*", text):
         return Reply("验证跟进", "请暂停反复尝试，并发一张已遮挡个人信息的报错截图，方便人工核实。请勿发送密码或验证码。", handoff=True)
 
+    if matches_apple_request(text):
+        verification = FAQ.get("商店验证提示")
+        if verification and verification[0].search(text):
+            return verification[1]
+        return Reply("苹果账号", APPLE_REPLY)
+
     paid = bool(PAID.search(text))
     recent_purchase = previous_topic in {"已购买", "购买后查看", "付款未生效"}
-    for keywords, reply in rules.items():
-        if isinstance(reply, dict) and "appleShareUrl" in reply and matches_apple_request(content, keywords):
-            return Reply("苹果账号", reply, check_renewal=not (paid or recent_purchase))
-
     decision = account_or_service_reply(text, previous_topic, paid) or configured_reply(text, rules, paid)
     # Don't let a disputed reminder replace a specific answer about login or installation.
     if (EXPIRY_DISPUTE and (decision.check_renewal or decision.topic in {"未匹配", "已购买", "价格"})
@@ -434,7 +444,7 @@ def account_or_service_reply(text, previous_topic, paid):
         r"|验证失败|未知错误|(?:账号|账户).{0,6}(?:都不管用|登不進|登录都失败)|id异常", text
     ):
         if STORE.search(text) or re.search(r"商店|提供的|给的|下载|几个账号", text) or previous_topic in {"苹果账号", "商店登录"}:
-            return Reply("商店登录", "若下载用的账号提示锁定或无法登录，请先停止反复尝试，回原网站刷新 iOS 教程，查看最新说明。只在 App Store 操作，请勿登录系统设置或 iCloud。仍失败请发打码后的提示截图。")
+            return Reply("商店登录", f"若下载账号被锁定或无法登录，请先停止反复尝试。{TUTORIAL_STEPS}{UPDATE_NOTICE}{STORE_SAFETY}")
         return Reply("登录排查", "您登录的是原网站，还是 App Store？网站请核对原注册地址和邮箱，忘记密码可在登录页重置。若提示账号锁定，请发打码后的报错截图，勿发送密码或验证码。")
 
     if re.search(r"流量.{0,9}(?:重置|用完|清除|负数|剩余|还有多少|不对|异常|用得|用的|没了)|(?:重置|重制|没|剩余).{0,5}流量|提前开启|额度用完", text):

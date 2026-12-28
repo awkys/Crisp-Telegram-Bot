@@ -89,7 +89,7 @@ class SupportFlowTests(BotTestCase):
     async def receive(self, text):
         await self.handler.messageForward(dict(self.message, content=text))
 
-    @patch("apple_accounts.requests.get")
+    @patch("requests.sessions.Session.request")
     async def test_missing_download_credentials_is_guidance_only(self, get):
         for profiles in ([self.expired], [self.active], []):
             self.session.clear()
@@ -108,7 +108,7 @@ class SupportFlowTests(BotTestCase):
             self.assertNotIn("密码：", answer)
         get.assert_not_called()
 
-    @patch("apple_accounts.requests.get")
+    @patch("requests.sessions.Session.request")
     async def test_verification_follow_up_does_not_trigger_account_delivery(self, get):
         self.lookup.return_value = [self.active]
         await self.receive("共享苹果账号无法退出")
@@ -150,7 +150,7 @@ class SupportFlowTests(BotTestCase):
         self.assertEqual(self.crisp.call_count, 2)
         self.assertNotIn("renewalReminderSentAt", self.session)
 
-    @patch("apple_accounts.requests.get")
+    @patch("requests.sessions.Session.request")
     async def test_handoff_suppresses_automation_but_preserves_telegram(self, get):
         await self.receive("你好，转人工")
         await self.receive("节点超时")

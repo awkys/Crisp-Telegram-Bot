@@ -220,7 +220,7 @@ class SupplementalRulesTests(unittest.TestCase):
 
 
 class FAQDeliveryTests(BotTestCase):
-    @patch("apple_accounts.requests.get")
+    @patch("requests.sessions.Session.request")
     async def test_no_model_or_account_issued_for_supplemental_questions(self, get):
         self.handler.openai = Mock()
         self.handler.callbackContext.bot_data["session"]["enableAI"] = True

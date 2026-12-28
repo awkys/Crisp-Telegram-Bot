@@ -15,7 +15,6 @@ import requests
 import yaml
 from telegram.ext import ContextTypes
 
-from apple_accounts import build_apple_reply
 from support import (
     BOT_NICKNAME, IMAGE_CONTEXT_SECONDS, MANUAL_PAUSE_SECONDS,
     REPEAT_SECONDS, context_topic, operator_topic, pause_automation, route,
@@ -871,7 +870,7 @@ async def createSession(data, decision=None):
         session["email"] = message_email
 
     lookup_email = message_email or (session or {}).get("email")
-    if lookup_email and decision and isinstance(decision.content, dict):
+    if lookup_email and decision and decision.topic in {"苹果账号", "下载账号入口", "商店登录", "账号切换"}:
         # A pasted Apple ID (including one from a previous message) is not the subscriber.
         lookup_email = None
     try:
@@ -914,27 +913,6 @@ async def createSession(data, decision=None):
             logging.debug("会话资料未更新 type=%s", type(error).__name__)
     return session_info
 
-async def get_eligible_apple_reply(rule, session_info):
-    # Message text and fuzzy email matches are useful for support, not for granting access.
-    email = (session_info or {}).get("contact_email")
-    if not email:
-        return None, None
-    valid_until = datetime.min
-    for profile in session_info.get("db_profiles") or []:
-        if str(profile.get("email") or "").strip().lower() != email:
-            continue
-        expiry = parse_datetime_value(get_account_expiry(profile))
-        if expiry is not None:
-            valid_until = max(valid_until, expiry)
-
-    if valid_until <= datetime.now():
-        return None, None
-    reply = await asyncio.to_thread(build_apple_reply, rule)
-    # A subscription can expire while the share page is loading.
-    if valid_until <= datetime.now():
-        return None, None
-    return reply
-
 def decide_reply(content, session):
     last_topic, sent = session.get("lastAutoReply", (None, 0))
     now = time.monotonic()
@@ -952,19 +930,11 @@ async def auto_reply(session_id, session, content, decision, session_info, flow)
         return
 
     reply = decision.content
-    preview = None
     topic = decision.topic
     reminder = renewal_reminder(session, session_info) if decision.check_renewal else None
     if reminder:
         _, reply = reminder
         topic = "续费提醒"
-        if isinstance(decision.content, dict):
-            flow.append("🍎 未查到有效套餐，未发送苹果账号。")
-    elif isinstance(reply, dict):
-        reply, preview = await get_eligible_apple_reply(reply, session_info)
-        if reply is None:
-            flow.append("🍎 未查到与会话邮箱匹配的有效套餐，未发送苹果账号。")
-            return
     elif reply is not None:
         last_topic, sent = session.get("lastAutoReply", (None, 0))
         if topic == last_topic and time.monotonic() - sent < REPEAT_SECONDS:
@@ -997,7 +967,7 @@ async def auto_reply(session_id, session, content, decision, session_info, flow)
         session.setdefault("renewalReminderSentAt", {})[reminder[0]] = time.time()
     if revision == session.get("manualRevision", 0):
         session["lastAutoReply"] = (topic, time.monotonic())
-    flow.extend(["", f"💡<b>自动回复</b>（{escape(topic)}）：{preview or escape(reply)}"])
+    flow.extend(["", f"💡<b>自动回复</b>（{escape(topic)}）：{escape(reply)}"])
     if decision.handoff:
         pause_automation(session)
         flow.append(f"👤 请人工跟进，自动回复暂停 {MANUAL_PAUSE_SECONDS // 60} 分钟。")
