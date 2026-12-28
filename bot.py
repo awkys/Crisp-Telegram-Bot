@@ -1,4 +1,5 @@
 
+import asyncio
 import os
 import yaml
 import logging
@@ -11,6 +12,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, Defaults, MessageHandler, filters, ContextTypes, CallbackQueryHandler
 
 import handler
+from support import MANUAL_PAUSE_SECONDS, operator_topic, pause_automation
 
 # Enable logging
 logging.basicConfig(
@@ -19,74 +21,66 @@ logging.basicConfig(
 # set higher logging level for httpx to avoid all GET and POST requests being logged
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-# Load Config
-try:
-    f = open('config.yml', 'r')
-    config = yaml.safe_load(f)
-except FileNotFoundError as error:
-    logging.warning('没有找到 config.yml，请复制 config.yml.example 并重命名为 config.yml')
-    exit(1)
+config = {}
+client = None
+openai = None
+IMGBB_API_URL = 'https://api.imgbb.com/1/upload'
 
-# Connect Crisp
-try:
-    crispCfg = config['crisp']
+
+def initialize(settings):
+    """Create clients once, only when starting the service."""
+    global config, client, openai
+    config = settings
+    crisp = config["crisp"]
     client = Crisp()
     client.set_tier("plugin")
-    client.authenticate(crispCfg['id'], crispCfg['key'])
+    client.authenticate(crisp["id"], crisp["key"])
     client.plugin.get_connect_account()
-    client.website.get_website(crispCfg['website'])
-except Exception as error:
-    logging.warning('无法连接 Crisp 服务，请确认 Crisp 配置项是否正确')
-    exit(1)
+    client.website.get_website(crisp["website"])
 
-# Connect OpenAI
-try:
-    openai = OpenAI(api_key=config['openai']['apiKey'],base_url='https://api.openai.com/v1')
-    openai.models.list()
-except Exception as error:
-    logging.warning('无法连接 OpenAI 服务，智能化回复将不会使用')
     openai = None
+    api_key = (config.get("openai") or {}).get("apiKey")
+    if api_key:
+        try:
+            ai = OpenAI(api_key=api_key, base_url="https://api.openai.com/v1", timeout=15, max_retries=0)
+            ai.models.list()
+            openai = ai
+        except Exception as error:
+            logging.warning("模型初始化失败，保留本地规则回复 type=%s", type(error).__name__)
+    handler.configure(config, client, openai, changeButton)
 
-def changeButton(sessionId,boolean):
-    return InlineKeyboardMarkup(
-        [
-            [InlineKeyboardButton(
-                text='关闭 AI 回复' if boolean else '打开 AI 回复',
-                callback_data=f'{sessionId},{boolean}'
-                )
-            ]
-        ]
-    )
+
+def changeButton(session_id, enabled):
+    minutes = MANUAL_PAUSE_SECONDS // 60
+    rows = [[
+        InlineKeyboardButton(f"人工接手 {minutes} 分钟", callback_data=f"{session_id},pause"),
+        InlineKeyboardButton("恢复自动回复", callback_data=f"{session_id},resume"),
+    ]]
+    if openai is not None:
+        rows.append([InlineKeyboardButton(
+            "关闭 AI 兜底" if enabled else "打开 AI 兜底",
+            callback_data=f"{session_id},{enabled}",
+        )])
+    return InlineKeyboardMarkup(rows)
+
 
 async def onReply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
-
-    if msg.chat_id != config['bot']['groupId']:
+    if msg.chat_id != config["bot"]["groupId"]:
         return
-    for sessionId in context.bot_data:
-        if context.bot_data[sessionId]['topicId'] == msg.message_thread_id:
-            query = {
-                "type": "text",
-                "content": msg.text,
-                "from": "operator",
-                "origin": "chat",
-                "user": {
-                    "nickname": '人工客服',
-                    "avatar": 'https://bpic.51yuansu.com/pic3/cover/03/47/92/65e3b3b1eb909_800.jpg'
-                }
-            }
-            client.website.send_message_in_conversation(
-                config['crisp']['website'],
-                sessionId,
-                query
-            )
-            return
+    session_id = get_target_session_id(context, msg.message_thread_id)
+    if not session_id:
+        return
+    session = context.bot_data[session_id]
+    pause_automation(session)
+    revision = session["manualRevision"]
+    try:
+        await asyncio.to_thread(send_text_to_client, session_id, msg.text)
+        if session.get("manualRevision") == revision and "manualUntil" in session:
+            session["staffTopic"] = operator_topic(msg.text)
+    except Exception:
+        await msg.reply_text("未确认送达，请在 Crisp 检查后再决定是否重发。")
 
-# Image upload config
-IMGBB_API_URL = 'https://api.imgbb.com/1/upload'
-IMGBB_API_KEY = config.get('imgbb', {}).get('apiKey', '')
-EASYIMAGES_API_URL = config.get('easyimages', {}).get('apiUrl', '')
-EASYIMAGES_API_TOKEN = config.get('easyimages', {}).get('apiToken', '')
 
 async def handleImage(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
@@ -113,17 +107,22 @@ async def handleImage(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text("未找到对应的 Crisp 会话，无法发送给客户。")
             return
 
+        session = context.bot_data[session_id]
+        pause_automation(session)
+        revision = session["manualRevision"]
         # 获取文件下载 URL
         file = await context.bot.get_file(file_id)
         file_url = file.file_path
 
         # 上传图片到已配置的图床
-        uploaded_url = upload_image(file_url, filename, mime_type)
+        uploaded_url = await asyncio.to_thread(upload_image, file_url, filename, mime_type)
 
         # 将图片作为 Crisp 文件消息推送给客户
-        send_image_to_client(session_id, uploaded_url, filename, mime_type)
+        await asyncio.to_thread(send_image_to_client, session_id, uploaded_url, filename, mime_type)
         if msg.caption:
-            send_text_to_client(session_id, msg.caption)
+            await asyncio.to_thread(send_text_to_client, session_id, msg.caption)
+            if session.get("manualRevision") == revision and "manualUntil" in session:
+                session["staffTopic"] = operator_topic(msg.caption)
         await msg.reply_text("图片已成功发送给客户！")
 
     except Exception as e:
@@ -131,9 +130,9 @@ async def handleImage(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logging.error(f"图片上传错误: {e}")
 
 def upload_image(file_url, filename='image.jpg', mime_type=None):
-    if IMGBB_API_KEY:
+    if (config.get("imgbb") or {}).get("apiKey"):
         return upload_image_to_imgbb(file_url, filename, mime_type)
-    if EASYIMAGES_API_URL and EASYIMAGES_API_TOKEN:
+    if (config.get("easyimages") or {}).get("apiUrl") and (config.get("easyimages") or {}).get("apiToken"):
         return upload_image_to_easyimages(file_url, filename, mime_type)
     raise ValueError("未配置图片上传服务，请配置 imgbb.apiKey 或 easyimages.apiUrl/apiToken")
 
@@ -157,7 +156,7 @@ def upload_image_to_imgbb(file_url, filename='image.jpg', mime_type=None):
         }
         res = requests.post(
             IMGBB_API_URL,
-            params={'key': IMGBB_API_KEY},
+            params={'key': (config.get("imgbb") or {}).get("apiKey")},
             files=files,
             timeout=60,
         )
@@ -181,9 +180,9 @@ def upload_image_to_easyimages(file_url, filename='image.jpg', mime_type=None):
             'image': (filename, image_data, mime_type),
         }
         data = {
-            'token': EASYIMAGES_API_TOKEN,
+            'token': (config.get("easyimages") or {}).get("apiToken"),
         }
-        res = requests.post(EASYIMAGES_API_URL, data=data, files=files, timeout=60)
+        res = requests.post((config.get("easyimages") or {}).get("apiUrl"), data=data, files=files, timeout=60)
         res.raise_for_status()
         res_data = res.json()
 
@@ -251,22 +250,41 @@ def send_image_to_client(session_id, image_url, filename='image.jpg', mime_type=
         raise
 
 async def onChange(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Parses the CallbackQuery and updates the message text."""
     query = update.callback_query
-
-    if openai is None:
-        await query.answer('无法设置此功能')
-    else:
-        data = query.data.split(',')
-        session = context.bot_data.get(data[0])
-        session["enableAI"] = not eval(data[1])
+    msg = query.message
+    session_id, _, action = (query.data or "").partition(",")
+    session = context.bot_data.get(session_id)
+    if (not session or not msg or msg.chat_id != config["bot"]["groupId"]
+            or msg.message_id != session["messageId"]):
+        await query.answer("该会话按钮已失效")
+        return
+    if action == "pause":
+        pause_automation(session)
+        await query.answer(f"已暂停自动回复 {MANUAL_PAUSE_SECONDS // 60} 分钟")
+    elif action == "resume":
+        session.pop("manualUntil", None)
+        session.pop("staffTopic", None)
+        await query.answer("已恢复自动回复")
+    elif action in {"True", "False"} and openai is not None:
+        # Replaying the same button must not undo the first click.
+        session["enableAI"] = action == "False"
         await query.answer()
-        try:
-             await query.edit_message_reply_markup(changeButton(data[0],session["enableAI"]))
-        except Exception as error:
-            print(error)
+        await query.edit_message_reply_markup(changeButton(session_id, session["enableAI"]))
+    else:
+        await query.answer("该操作不可用")
+
 
 def main():
+    if os.getenv("RUNNER_NAME") is not None:
+        return
+    try:
+        with open("config.yml", encoding="utf-8") as file:
+            initialize(yaml.safe_load(file))
+    except FileNotFoundError:
+        raise SystemExit("没有找到 config.yml，请复制 config.yml.example 并重命名为 config.yml")
+    except Exception as error:
+        raise SystemExit(f"无法初始化客服，请检查配置和 Crisp 连接（{type(error).__name__}）") from None
+
     try:
         app = (
             Application.builder()
@@ -275,9 +293,6 @@ def main():
             .post_stop(handler.shutdown)
             .build()
         )
-        # 启动 Bot
-        if os.getenv('RUNNER_NAME') is not None:
-            return
         app.add_handler(MessageHandler(filters.TEXT, onReply))
         app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, handleImage))
         app.add_handler(CallbackQueryHandler(onChange))

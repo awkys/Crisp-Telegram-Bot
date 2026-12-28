@@ -6,8 +6,8 @@ import re
 import time
 from datetime import date, datetime
 from html import escape
+from weakref import WeakValueDictionary
 
-import bot
 import json
 import base64
 import socketio
@@ -15,21 +15,28 @@ import requests
 import yaml
 from telegram.ext import ContextTypes
 
-from apple_accounts import build_apple_reply, matches_apple_request
+from apple_accounts import build_apple_reply
+from support import (
+    BOT_NICKNAME, IMAGE_CONTEXT_SECONDS, MANUAL_PAUSE_SECONDS,
+    REPEAT_SECONDS, context_topic, operator_topic, pause_automation, route,
+)
 
-config = bot.config
-client = bot.client
-openai = bot.openai
-changeButton = bot.changeButton
-groupId = config["bot"]["groupId"]
-websiteId = config["crisp"]["website"]
-payload = config["openai"]["payload"]
+def configure(settings, crisp_client, ai_client, buttons):
+    global config, client, openai, changeButton, groupId, websiteId, payload
+    config, client, openai, changeButton = settings, crisp_client, ai_client, buttons
+    groupId = config["bot"]["groupId"]
+    websiteId = config["crisp"]["website"]
+    payload = (config.get("openai") or {}).get("payload") or ""
+
+
+SESSION_LOCKS = WeakValueDictionary()
 USER_LOOKUP_WARNED = set()
 USER_LOOKUP_EMPTY_WARNED = False
 USER_LOOKUP_EXAMPLE_WARNED = False
 USER_LOOKUP_EXAMPLE_CACHE = None
 EXAMPLE_CONFIG_CACHE = None
 PENDING_SESSION_EMAILS = {}
+PENDING_HANDOFFS = {}
 DB_TIMEOUTS = {
     "connect_timeout": 3,
     "read_timeout": 5,
@@ -59,14 +66,8 @@ DEFAULT_RENEWAL_REMINDER_MESSAGE = (
 )
 
 def getKey(content: str):
-    for keywords, reply in config["autoreply"].items():
-        if isinstance(reply, dict) and "appleShareUrl" in reply:
-            matched = matches_apple_request(content, keywords)
-        else:
-            matched = any(key in content for key in keywords.split("|"))
-        if matched:
-            return True, reply
-    return False, None
+    reply = route(content, config["autoreply"])
+    return reply.content is not None, reply.content
 
 def get_meta_value(data, aliases):
     if not isinstance(data, dict):
@@ -724,7 +725,8 @@ def get_profile_renewal_issues(profile):
         issues.append("套餐已过期")
 
     remaining_traffic = get_remaining_traffic_bytes(profile)
-    if remaining_traffic is not None and remaining_traffic <= 0:
+    # An unprovisioned account with 0/0 bytes hasn't consumed a traffic allowance.
+    if remaining_traffic is not None and remaining_traffic <= 0 and parse_traffic_bytes(profile.get("total_traffic")) != 0:
         issues.append("流量已用完")
     return issues
 
@@ -736,9 +738,9 @@ def append_profile_lines(flow, profile, include_site=True):
     last_used_at = format_time(profile.get("last_used_at") or profile.get("last_login_at"), zero_text="从未使用")
 
     if include_site and site:
-        flow.append(f"🌐<b>所属网站</b>：{site}")
+        flow.append(f"🌐<b>所属网站</b>：{escape(str(site))}")
     if plan not in (None, ""):
-        flow.append(f"🪪<b>使用套餐</b>：{plan}")
+        flow.append(f"🪪<b>使用套餐</b>：{escape(str(plan))}")
     if expired_at:
         flow.append(f"⏰<b>到期时间</b>：{expired_at}")
     if remaining_traffic:
@@ -777,7 +779,7 @@ def build_renewal_reminder_message(profile, issues):
         logging.warning("续费提醒文案格式化失败，已使用默认文案: %s", error)
         return DEFAULT_RENEWAL_REMINDER_MESSAGE.format(**params)
 
-def send_text_to_client(session_id, content, nickname="智能客服"):
+def send_text_to_client(session_id, content, nickname=BOT_NICKNAME):
     query = {
         "type": "text",
         "content": content,
@@ -790,54 +792,32 @@ def send_text_to_client(session_id, content, nickname="智能客服"):
     }
     client.website.send_message_in_conversation(websiteId, session_id, query)
 
-def maybe_send_renewal_reminder(session_id, session, session_info):
+def renewal_reminder(session, session_info):
+    """Prepare one reminder. Only record its cooldown after Crisp accepts it."""
     reminder_config = get_renewal_reminder_config()
-    if reminder_config.get("enabled", True) is False:
-        return
-
-    email = session_info["email"]
+    email = session_info.get("contact_email")
+    if not email or email != session_info.get("email") or reminder_config.get("enabled", True) is False:
+        return None
     profiles = [
-        profile for profile in session_info["db_profiles"]
-        if email and str(profile.get("email") or "").strip().lower() == email
+        profile for profile in session_info.get("db_profiles", [])
+        if str(profile.get("email") or "").strip().lower() == email
     ]
-    checked_at = datetime.now()
-    for profile in profiles:
-        expires_at = parse_datetime_value(get_account_expiry(profile))
-        if expires_at is not None and expires_at > checked_at:
-            return
-
+    # The same email can belong to multiple independent sites. Don't guess a payment URL.
+    if len(profiles) != 1:
+        return None
+    profile = profiles[0]
+    expires_at = parse_datetime_value(get_account_expiry(profile))
+    if expires_at is not None and expires_at > datetime.now():
+        return None
+    issues = get_profile_renewal_issues(profile)
+    if not issues:
+        return None
+    reminder_key = "|".join([email, profile.get("site") or "", ",".join(issues)])
     cooldown_seconds = int(reminder_config.get("cooldownSeconds", 86400))
-    sent_at = session.setdefault("renewalReminderSentAt", {})
-    now = int(time.time())
-
-    for profile in profiles:
-        issues = get_profile_renewal_issues(profile)
-        if not issues:
-            continue
-
-        reminder_key = "|".join([
-            profile.get("email") or "",
-            profile.get("site") or "",
-            ",".join(issues),
-        ])
-        previous_sent_at = sent_at.get(reminder_key)
-        if previous_sent_at and now - previous_sent_at < cooldown_seconds:
-            continue
-
-        message = build_renewal_reminder_message(profile, issues)
-        try:
-            send_text_to_client(session_id, message)
-            sent_at[reminder_key] = now
-            logging.info(
-                "已发送续费提醒 session=%s site=%s email=%s expiry=%s reason=%s",
-                session_id,
-                profile.get("site"),
-                mask_email(profile.get("email")),
-                get_account_expiry(profile),
-                "、".join(issues),
-            )
-        except Exception as error:
-            logging.warning("发送续费提醒失败 session=%s: %s", session_id, error)
+    previous = session.get("renewalReminderSentAt", {}).get(reminder_key)
+    if previous and time.time() - previous < cooldown_seconds:
+        return None
+    return reminder_key, build_renewal_reminder_message(profile, issues)
 
 def build_session_info(sessionId, fallback_email=None):
     metas = client.website.get_conversation_metas(websiteId, sessionId)
@@ -853,9 +833,9 @@ def build_session_info(sessionId, fallback_email=None):
 
     flow = ['📠<b>Crisp消息推送</b>','']
     if len(email) > 0:
-        flow.append(f'📧<b>电子邮箱</b>：{email}')
+        flow.append(f'📧<b>电子邮箱</b>：{escape(email)}')
     if visitor_location:
-        flow.append(f'📍<b>客户位置</b>：{visitor_location}')
+        flow.append(f'📍<b>客户位置</b>：{escape(visitor_location)}')
 
     if db_profiles:
         for index, db_profile in enumerate(db_profiles):
@@ -880,25 +860,33 @@ def getMetas(sessionId, fallback_email=None):
     return build_session_info(sessionId, fallback_email)["message"]
 
 
-async def createSession(data):
+async def createSession(data, decision=None):
     bot = callbackContext.bot
     botData = callbackContext.bot_data
     sessionId = data["session_id"]
     session = botData.get(sessionId)
-    message_email = extract_email_from_message(data) or PENDING_SESSION_EMAILS.pop(sessionId, "")
+    pending_email = PENDING_SESSION_EMAILS.pop(sessionId, "")
+    message_email = extract_email_from_message(data) or pending_email
     if session is not None and message_email:
         session["email"] = message_email
 
     lookup_email = message_email or (session or {}).get("email")
-    if lookup_email and data.get("type") == "text" and isinstance(getKey(data["content"])[1], dict):
+    if lookup_email and decision and isinstance(decision.content, dict):
         # A pasted Apple ID (including one from a previous message) is not the subscriber.
         lookup_email = None
-    session_info = build_session_info(sessionId, lookup_email)
+    try:
+        session_info = await asyncio.to_thread(build_session_info, sessionId, lookup_email)
+    except Exception as error:
+        logging.warning("无法获取会话资料 type=%s", type(error).__name__)
+        session_info = {
+            "message": "暂时无法获取会话资料，请人工核实。",
+            "email": "", "contact_email": "", "db_profiles": [],
+        }
     metas = session_info["message"]
     if session is None:
         enableAI = False if openai is None else True
-        topic = await bot.create_forum_topic(
-            groupId,data["user"]["nickname"])
+        nickname = str((data.get("user") or {}).get("nickname") or "").strip()
+        topic = await bot.create_forum_topic(groupId, nickname[:120] or "访客")
         msg = await bot.send_message(
             groupId,
             metas,
@@ -912,6 +900,8 @@ async def createSession(data):
             'email': message_email
         }
         session = botData[sessionId]
+        if sessionId in PENDING_HANDOFFS:
+            session["manualUntil"], session["staffTopic"] = PENDING_HANDOFFS.pop(sessionId)
     else:
         try:
             await bot.edit_message_text(
@@ -921,8 +911,7 @@ async def createSession(data):
                 reply_markup=changeButton(sessionId, session.get('enableAI', False))
             )
         except Exception as error:
-            print(error)
-    maybe_send_renewal_reminder(sessionId, session, session_info)
+            logging.debug("会话资料未更新 type=%s", type(error).__name__)
     return session_info
 
 async def get_eligible_apple_reply(rule, session_info):
@@ -946,53 +935,146 @@ async def get_eligible_apple_reply(rule, session_info):
         return None, None
     return reply
 
-async def sendMessage(data, session_info=None):
+def decide_reply(content, session):
+    last_topic, sent = session.get("lastAutoReply", (None, 0))
+    now = time.monotonic()
+    previous = context_topic(now, last_topic, sent, session.get("manualUntil"), session.get("staffTopic"))
+    recent_image = "lastImageAt" in session and now - session["lastImageAt"] < IMAGE_CONTEXT_SECONDS
+    return route(content, config.get("autoreply") or {}, previous, recent_image)
+
+
+async def auto_reply(session_id, session, content, decision, session_info, flow):
+    revision = session.get("manualRevision", 0)
+    if session.get("manualUntil", 0) > time.monotonic():
+        flow.append("👤 人工跟进中，自动回复已暂停。")
+        return
+    if decision.silent:
+        return
+
+    reply = decision.content
+    preview = None
+    topic = decision.topic
+    reminder = renewal_reminder(session, session_info) if decision.check_renewal else None
+    if reminder:
+        _, reply = reminder
+        topic = "续费提醒"
+        if isinstance(decision.content, dict):
+            flow.append("🍎 未查到有效套餐，未发送苹果账号。")
+    elif isinstance(reply, dict):
+        reply, preview = await get_eligible_apple_reply(reply, session_info)
+        if reply is None:
+            flow.append("🍎 未查到与会话邮箱匹配的有效套餐，未发送苹果账号。")
+            return
+    elif reply is not None:
+        last_topic, sent = session.get("lastAutoReply", (None, 0))
+        if topic == last_topic and time.monotonic() - sent < REPEAT_SECONDS:
+            flow.append("💬 近期已回复同类问题，未重复发送。")
+            return
+    elif openai is not None and session.get("enableAI"):
+        if EMAIL_PATTERN.search(content) or re.search(
+            r"https?://|(?:密码|口令|重置链接|验证码)\s*[:：是为]|^\s*\d{4,}\s*$", content, re.I
+        ):
+            flow.append("🔒 消息可能含个人信息，已跳过模型，请人工核实。")
+            return
+        response = await asyncio.to_thread(
+            openai.chat.completions.create,
+            model=(config.get("openai") or {}).get("model") or "gpt-3.5-turbo",
+            messages=[
+                {"role": "system", "content": payload},
+                {"role": "user", "content": content},
+            ],
+        )
+        reply = response.choices[0].message.content
+        topic = "AI"
+        if not session.get("enableAI"):
+            return
+
+    # A human may have taken over while a remote reply was loading.
+    if not reply or revision != session.get("manualRevision", 0) or session.get("manualUntil", 0) > time.monotonic():
+        return
+    await asyncio.to_thread(send_text_to_client, session_id, reply)
+    if reminder:
+        session.setdefault("renewalReminderSentAt", {})[reminder[0]] = time.time()
+    if revision == session.get("manualRevision", 0):
+        session["lastAutoReply"] = (topic, time.monotonic())
+    flow.extend(["", f"💡<b>自动回复</b>（{escape(topic)}）：{preview or escape(reply)}"])
+    if decision.handoff:
+        pause_automation(session)
+        flow.append(f"👤 请人工跟进，自动回复暂停 {MANUAL_PAUSE_SECONDS // 60} 分钟。")
+    return True
+
+
+def event_key(data):
+    # Both fields are supplied for real Crisp messages. Do not guess from text alone.
+    if data.get("timestamp") is not None and data.get("fingerprint") is not None:
+        return (data["timestamp"], data["fingerprint"])
+    return None
+
+
+def record_delivery(session, key, state):
+    if key is None:
+        return
+    events = session.setdefault("recentEvents", {})
+    events[key] = state
+    if len(events) > 64:
+        del events[next(iter(events))]
+
+
+async def sendMessage(data, session_info=None, decision=None):
     bot = callbackContext.bot
     botData = callbackContext.bot_data
     sessionId = data["session_id"]
     session = botData.get(sessionId)
 
-    client.website.mark_messages_read_in_conversation(websiteId,sessionId,
-        {"from": "user", "origin": "chat", "fingerprints": [data["fingerprint"]]}
-    )
+    key = event_key(data)
 
     if data["type"] == "text":
         flow = ['📠<b>消息推送</b>','']
-        flow.append(f"🧾<b>消息内容</b>：{escape(data['content'])}")
-
-        telegram_preview = None
-        result, autoreply = getKey(data["content"])
-        if isinstance(autoreply, dict):
-            autoreply, telegram_preview = await get_eligible_apple_reply(autoreply, session_info)
-            if autoreply is None:
-                flow.extend(["", "🍎 未查到与会话邮箱匹配的有效套餐，未发送苹果账号。"])
-        elif not result and openai is not None and session["enableAI"] is True:
-            response = openai.chat.completions.create(
-                model="gpt-3.5-turbo",
-                messages=[
-                    {"role": "system", "content": payload},
-                    {"role": "user", "content": data["content"]}
-                ]
-            )
-            autoreply = response.choices[0].message.content
-
-        if autoreply is not None:
-            send_text_to_client(sessionId, autoreply)
-            flow.extend(["", f"💡<b>自动回复</b>：{telegram_preview or escape(autoreply)}"])
+        decision = decision or decide_reply(data["content"], session)
+        if decision.topic == "敏感资料":
+            flow.append("🔒 消息可能含密码或验证码，内容已隐藏，请在 Crisp 核实。")
+        else:
+            flow.append(f"🧾<b>消息内容</b>：{escape(data['content'])}")
+        try:
+            if session.get("recentEvents", {}).get(key) == "answered":
+                flow.append("💬 已回复客户，本次仅补发 Telegram 通知。")
+            elif await auto_reply(sessionId, session, data["content"], decision, session_info or {}, flow):
+                record_delivery(session, key, "answered")
+        except Exception as error:
+            logging.warning("自动回复异常 session=%s type=%s", sessionId, type(error).__name__)
+            flow.append("⚠️ 自动回复失败，请人工检查会话。")
+            if decision.handoff:
+                pause_automation(session)
         await bot.send_message(
             groupId,
             '\n'.join(flow),
             message_thread_id=session["topicId"],
-            disable_web_page_preview=True if telegram_preview else None,
+            disable_web_page_preview=True,
         )
-    elif data["type"] == "file" and str(data["content"]["type"]).count("image") > 0:
+    elif (data["type"] == "file" and isinstance(data.get("content"), dict)
+          and str(data["content"].get("type", "")).startswith("image/") and data["content"].get("url")):
         await bot.send_photo(
             groupId,
             data["content"]["url"],
             message_thread_id=session["topicId"]
         )
+        session["lastImageAt"] = time.monotonic()
     else:
-        print("Unhandled Message Type : ", data["type"])
+        await bot.send_message(
+            groupId, "📎 客户发送了其他类型的消息，请在 Crisp 中查看。",
+            message_thread_id=session["topicId"],
+        )
+        record_delivery(session, key, "forwarded")
+        return
+    record_delivery(session, key, "forwarded")
+    if session.get("manualUntil", 0) <= time.monotonic() and data.get("fingerprint") is not None:
+        try:
+            await asyncio.to_thread(
+                client.website.mark_messages_read_in_conversation, websiteId, sessionId,
+                {"from": "user", "origin": "chat", "fingerprints": [data["fingerprint"]]},
+            )
+        except Exception as error:
+            logging.warning("消息已转发，标记已读失败 type=%s", type(error).__name__)
 
 sio = socketio.AsyncClient(reconnection_attempts=5, logger=True)
 # Def Event Handlers
@@ -1004,6 +1086,7 @@ async def connect():
         "password": config["crisp"]["key"],
         "events": [
             "message:send",
+            "message:received",
             "session:set_email",
             "session:update_verify",
             "session:set_data"
@@ -1019,10 +1102,40 @@ async def disconnect():
     print("Disconnected from server.")
 @sio.on("message:send")
 async def messageForward(data):
-    if data["website_id"] != websiteId:
+    if data["website_id"] != websiteId or data.get("from", "user") != "user":
         return
-    session_info = await createSession(data)
-    await sendMessage(data, session_info)
+    session_id = data["session_id"]
+    # Keep turns in order within one conversation. Other sessions and operator
+    # takeovers must stay responsive while this one is awaiting a remote API.
+    async with SESSION_LOCKS.setdefault(session_id, asyncio.Lock()):
+        session = callbackContext.bot_data.get(session_id, {})
+        if session.get("recentEvents", {}).get(event_key(data)) == "forwarded":
+            return
+        decision = decide_reply(data["content"], session) if data["type"] == "text" else None
+        session_info = await createSession(data, decision)
+        await sendMessage(data, session_info, decision)
+
+@sio.on("message:received")
+async def operatorReply(data):
+    # Crisp echoes our own messages on this event too.
+    if data.get("website_id") != websiteId or data.get("from") != "operator":
+        return
+    if data.get("type") not in {"text", "file", "audio", "animation"}:
+        return
+    session_id = data.get("session_id")
+    if not session_id or (data.get("user") or {}).get("nickname") == BOT_NICKNAME:
+        return
+    session = callbackContext.bot_data.get(session_id)
+    text = data.get("content") if data.get("type") == "text" else None
+    if session is not None:
+        pause_automation(session, text)
+    else:
+        # The operator may respond before we finish creating the Telegram topic.
+        now = time.monotonic()
+        for key, (deadline, _) in list(PENDING_HANDOFFS.items()):
+            if deadline <= now:
+                del PENDING_HANDOFFS[key]
+        PENDING_HANDOFFS[session_id] = now + MANUAL_PAUSE_SECONDS, operator_topic(text)
 
 @sio.on("session:set_data")
 async def sessionDataForward(data):
@@ -1033,6 +1146,11 @@ async def sessionDataForward(data):
     if not sessionId:
         return
 
+    async with SESSION_LOCKS.setdefault(sessionId, asyncio.Lock()):
+        await refresh_session(sessionId, data)
+
+
+async def refresh_session(sessionId, data):
     bot = callbackContext.bot
     botData = callbackContext.bot_data
     session = botData.get(sessionId)
@@ -1047,7 +1165,7 @@ async def sessionDataForward(data):
         session["email"] = event_email
 
     try:
-        session_info = build_session_info(sessionId, event_email or session.get("email"))
+        session_info = await asyncio.to_thread(build_session_info, sessionId, event_email or session.get("email"))
         metas = session_info["message"]
         await bot.edit_message_text(
             metas,
@@ -1055,7 +1173,6 @@ async def sessionDataForward(data):
             session["messageId"],
             reply_markup=changeButton(sessionId, session.get("enableAI", False))
         )
-        maybe_send_renewal_reminder(sessionId, session, session_info)
     except Exception as error:
         logging.warning("刷新 Telegram 会话信息失败 session=%s: %s", sessionId, error)
 

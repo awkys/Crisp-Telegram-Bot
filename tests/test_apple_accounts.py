@@ -38,9 +38,9 @@ class AppleAccountTests(unittest.TestCase):
                 choose.assert_called_once_with([("first", "a"), ("second", "b")])
 
 
-class ReplyTests(unittest.IsolatedAsyncioTestCase):
+class BotTestCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        # Importing the real bot would connect to external services.
+        # Use the same initialization boundary as the service without opening connections.
         bot = Mock(openai=None)
         bot.config = {
             "bot": {"groupId": 10}, "crisp": {"website": "site"}, "openai": {"payload": ""},
@@ -48,8 +48,10 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
         }
         socketio = Mock()
         socketio.AsyncClient.return_value.on.return_value = lambda callback: callback
-        with patch.dict(sys.modules, {"bot": bot, "socketio": socketio, "telegram.ext": Mock()}):
+        with patch.dict(sys.modules, {"socketio": socketio, "telegram.ext": Mock()}):
+            sys.modules.pop("handler", None)
             import handler
+        handler.configure(bot.config, bot.client, bot.openai, bot.changeButton)
         self.handler = handler
         self.crisp = bot.client.website.send_message_in_conversation
         self.telegram = AsyncMock()
@@ -75,6 +77,8 @@ class ReplyTests(unittest.IsolatedAsyncioTestCase):
         await self.handler.sendMessage(dict(self.message, content=content), self.info)
         return self.crisp.call_args.args[2]["content"], self.telegram.send_message.await_args.args[1]
 
+
+class ReplyTests(BotTestCase):
     @patch("apple_accounts.requests.get")
     async def test_expired_customer_only_receives_existing_renewal_reminder(self, get):
         expired = dict(self.active, expired_at=int(time.time()) - 3600, remaining_traffic=0)
