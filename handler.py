@@ -15,20 +15,29 @@ import requests
 import yaml
 from telegram.ext import ContextTypes
 
+from batching import MessageBatcher
+from dialogue import context_summary, remember_turn
 from support import (
-    BOT_NICKNAME, IMAGE_CONTEXT_SECONDS, MANUAL_PAUSE_SECONDS,
-    REPEAT_SECONDS, context_topic, operator_topic, pause_automation, route,
+    BOT_NICKNAME, MANUAL_PAUSE_SECONDS, REPEAT_SECONDS, Reply, active_staff_topic, compact, context_topic,
+    follow_staff_topic, is_image, is_operator_reply, pause_automation, payment_context_at, route,
+)
+from turns import (
+    EMAIL_PATTERN, MULTI_MISS_REPLY, BatchPlan, contains_secret, is_repeat, plan_batch, plan_turn,
+    private_account, record_reply, skip_model as _skip_model, urgent_request,
 )
 
 def configure(settings, crisp_client, ai_client, buttons):
-    global config, client, openai, changeButton, groupId, websiteId, payload
+    global config, client, openai, changeButton, groupId, websiteId, payload, batcher
     config, client, openai, changeButton = settings, crisp_client, ai_client, buttons
     groupId = config["bot"]["groupId"]
     websiteId = config["crisp"]["website"]
     payload = (config.get("openai") or {}).get("payload") or ""
+    delay = float((config.get("conversation") or {}).get("mergeDelaySeconds", 2))
+    batcher = MessageBatcher(deliver_batch, delay=delay)
 
 
 SESSION_LOCKS = WeakValueDictionary()
+batcher = None
 USER_LOOKUP_WARNED = set()
 USER_LOOKUP_EMPTY_WARNED = False
 USER_LOOKUP_EXAMPLE_WARNED = False
@@ -58,7 +67,6 @@ V2BOARD_ACTIVITY_TABLES = ("v2_stat_user", "stat_user", "v2_user_traffic_log", "
 METRON_ACTIVITY_TABLES = ("user_traffic_log", "user_subscribe_log", "alive_ip")
 ACTIVITY_TIME_COLUMNS = ("log_time", "request_time", "datetime", "record_at", "created_at", "updated_at", "date")
 CRISP_API_BASE_URL = "https://api.crisp.chat/v1"
-EMAIL_PATTERN = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
 DEFAULT_RENEWAL_REMINDER_MESSAGE = (
     "亲，系统检测到您的 {site} 账号{reason}，当前可能无法正常使用。"
     "请登录 {website} 购买或续费套餐。购买后请回到客户端更新订阅并重新连接。"
@@ -140,6 +148,9 @@ def extract_email_from_message(data):
     if not isinstance(data, dict):
         return ""
     for key in ("email", "data", "content", "user", "visitor", "profile", "verifications", "participants"):
+        if key == "content" and is_image(data):
+            # Attachment names and signed URLs do not identify the subscriber.
+            continue
         email = extract_email_from_value(data.get(key))
         if email:
             return email
@@ -825,7 +836,9 @@ def build_session_info(sessionId, fallback_email=None):
     contact_email = normalize_email(
         metas.get("email") or (conversation.get("meta") or {}).get("email") or conversation.get("email")
     )
-    email = contact_email or normalize_email(fallback_email) or extract_email_from_value(conversation)
+    # A conversation preview can include a pasted login or secret. Only use
+    # contact fields and the fallback already screened for this message.
+    email = contact_email or normalize_email(fallback_email)
     data = metas.get("data") or {}
     crisp_profile = build_user_profile_from_crisp_data(data)
     db_profiles = query_user_profiles_across_sites(email)
@@ -865,13 +878,15 @@ async def createSession(data, decision=None):
     sessionId = data["session_id"]
     session = botData.get(sessionId)
     pending_email = PENDING_SESSION_EMAILS.pop(sessionId, "")
-    message_email = extract_email_from_message(data) or pending_email
+    # Do not let an Apple ID or a credential pasted in chat replace the
+    # subscriber email, even for the next message or a newly created topic.
+    private_message = decision and private_account(data["content"], decision)
+    message_email = pending_email if private_message else extract_email_from_message(data) or pending_email
     if session is not None and message_email:
         session["email"] = message_email
 
     lookup_email = message_email or (session or {}).get("email")
-    if lookup_email and decision and decision.topic in {"苹果账号", "下载账号入口", "商店登录", "账号切换"}:
-        # A pasted Apple ID (including one from a previous message) is not the subscriber.
+    if private_message:
         lookup_email = None
     try:
         session_info = await asyncio.to_thread(build_session_info, sessionId, lookup_email)
@@ -914,64 +929,149 @@ async def createSession(data, decision=None):
     return session_info
 
 def decide_reply(content, session):
-    last_topic, sent = session.get("lastAutoReply", (None, 0))
+    return plan_turn([content], session, config.get("autoreply") or {}, time.monotonic())
+
+
+def suppress_pending(session_id):
+    """A manual takeover, even a short one, invalidates all queued auto replies."""
+    if batcher is not None:
+        for item in batcher.pending(session_id):
+            item["_hold"] = True
+        batcher.release(session_id)
+
+
+def _held(events, session):
+    return any(item.get("_hold") for item in events) or session.get("manualUntil", 0) > time.monotonic()
+
+
+def _staff_notice(flow, reason, summary):
+    flow.append(f"👤 <b>待人工处理</b>　{reason}")
+    if summary:
+        flow.append("排查进度　" + escape(summary))
+
+
+async def _ask_model(content, summary):
+    instructions = (payload + "\n只回答当前客服问题。不要索取或提供密码、验证码、订阅链接或账号。"
+                    "不确定或需要核实账号、付款、退款时只输出 [HANDOFF]。不要声称已执行任何后台操作。")
+    if summary:
+        instructions += "\n同一会话近期排查信息（仅作参考，用户可能已更换话题）\n" + summary
+    response = await asyncio.to_thread(
+        openai.chat.completions.create,
+        model=(config.get("openai") or {}).get("model") or "gpt-3.5-turbo",
+        messages=[
+            {"role": "system", "content": instructions},
+            {"role": "user", "content": content},
+        ],
+    )
+    answer = response.choices[0].message.content
+    if (not isinstance(answer, str) or not answer.strip() or len(answer) > 1200
+            or re.search(r"\[handoff\]|@|://|www\.|(?:账号|密码|验证码|密钥)[:=]|"
+                         r"(?:提供|告诉|发给|输入|发送).{0,8}(?:密码|验证码|密钥|订阅链接)|"
+                         r"(?:已(?:经)?(?:为您|帮您|帮你|给你)?(?:完成|成功)?(?:退款|退回|转移|重置|开通|核实)|"
+                         r"(?:退款|转移|重置|开通)(?:已完成|成功|好了))",
+                         compact(answer))):
+        return None
+    return answer.strip()
+
+
+async def _model_reply(session, content, summary):
+    if openai is None or not session.get("enableAI"):
+        return None, "未匹配到可靠答复，模型未启用"
+    try:
+        answer = await _ask_model(content, summary)
+    except Exception as error:
+        logging.warning("模型未能回答 type=%s", type(error).__name__)
+        return None, "模型请求失败，未自动回复"
+    if not session.get("enableAI"):
+        return None, "已关闭模型，未自动回复"
+    if not answer:
+        return None, "模型未给出可直接发送的答复"
+    return Reply("AI", answer), None
+
+
+async def auto_reply(session_id, session, content, decision, session_info, flow, events):
+    """Return the delivery state, separately from whether Telegram was notified."""
     now = time.monotonic()
-    previous = context_topic(now, last_topic, sent, session.get("manualUntil"), session.get("staffTopic"))
-    recent_image = "lastImageAt" in session and now - session["lastImageAt"] < IMAGE_CONTEXT_SECONDS
-    return route(content, config.get("autoreply") or {}, previous, recent_image)
-
-
-async def auto_reply(session_id, session, content, decision, session_info, flow):
     revision = session.get("manualRevision", 0)
-    if session.get("manualUntil", 0) > time.monotonic():
+    if _held(events, session):
         flow.append("👤 人工跟进中，自动回复已暂停。")
-        return
+        return "pending"
+    summary = context_summary(session, now)
     if decision.silent:
-        return
+        if decision.handoff:
+            pause_automation(session)
+            _staff_notice(flow, f"客户请求人工，自动回复暂停 {MANUAL_PAUSE_SECONDS // 60} 分钟。请在 Crisp 核实。", summary)
+            return "handoff"
+        remember_turn(session, content, decision, now)
+        if decision.topic in {"确认或致谢", "确认或补充"} and any(c.isalnum() for c in content):
+            return "handled"
+        if decision.topic == "资料补充":
+            _staff_notice(flow, "客户补充了信息，未重复提问。", context_summary(session, now))
+        elif decision.topic == "待核实":
+            _staff_notice(flow, "客户更正或补充了问题，请结合上文判断。", summary)
+        else:
+            _staff_notice(flow, "请在 Crisp 核实原消息。", summary)
+        return "pending"
 
-    reply = decision.content
-    topic = decision.topic
-    reminder = renewal_reminder(session, session_info) if decision.check_renewal else None
+    paid_at = payment_context_at(content, now, session.get("lastPaymentAt"))
+    if paid_at is None:
+        session.pop("lastPaymentAt", None)
+    else:
+        session["lastPaymentAt"] = paid_at
+
+    reminder = renewal_reminder(session, session_info) if decision.check_renewal and paid_at is None else None
+    missed = session.get("lastMissAt")
+    following_miss = missed is not None and 0 <= now - missed < REPEAT_SECONDS
+    reason = None
     if reminder:
-        _, reply = reminder
-        topic = "续费提醒"
-    elif reply is not None:
-        last_topic, sent = session.get("lastAutoReply", (None, 0))
-        if topic == last_topic and time.monotonic() - sent < REPEAT_SECONDS:
-            flow.append("💬 近期已回复同类问题，未重复发送。")
-            return
-    elif openai is not None and session.get("enableAI"):
-        if EMAIL_PATTERN.search(content) or re.search(
-            r"https?://|(?:密码|口令|重置链接|验证码)\s*[:：是为]|^\s*\d{4,}\s*$", content, re.I
-        ):
-            flow.append("🔒 消息可能含个人信息，已跳过模型，请人工核实。")
-            return
-        response = await asyncio.to_thread(
-            openai.chat.completions.create,
-            model=(config.get("openai") or {}).get("model") or "gpt-3.5-turbo",
-            messages=[
-                {"role": "system", "content": payload},
-                {"role": "user", "content": content},
-            ],
-        )
-        reply = response.choices[0].message.content
-        topic = "AI"
-        if not session.get("enableAI"):
-            return
+        decision = Reply("续费提醒", reminder[1])
+    elif decision.content is None:
+        skip = _skip_model(content)
+        if skip:
+            _staff_notice(flow, skip + "，请结合上文回复。", summary)
+            return "pending"
+        decision, reason = await _model_reply(session, content, summary)
+    elif following_miss and decision.topic in {"问候", "在线咨询"}:
+        reason = "客户在未获答复后再次询问"
 
-    # A human may have taken over while a remote reply was loading.
-    if not reply or revision != session.get("manualRevision", 0) or session.get("manualUntil", 0) > time.monotonic():
-        return
-    await asyncio.to_thread(send_text_to_client, session_id, reply)
+    if revision != session.get("manualRevision", 0) or _held(events, session):
+        flow.append("👤 人工已介入，取消待发回复。")
+        return "pending"
+    now = time.monotonic()
+    if decision and decision.topic == "AI" and is_repeat(session, decision, now):
+        reason = "模型重复了近期的答复，已拦截"
+    if reason:
+        if not following_miss:
+            session["lastMissAt"] = now
+            _staff_notice(flow, reason + "，请结合上文回复。", summary)
+            return "pending"
+        flow.append("👤 连续未解决，" + reason + "。")
+        decision = MULTI_MISS_REPLY
+    if is_repeat(session, decision, now):
+        session.pop("lastMissAt", None)
+        remember_turn(session, content, decision, now, repeat=True)
+        flow.append("💬 近期已回复相同内容，未重复发送。")
+        return "handled"
+
+    try:
+        await asyncio.to_thread(send_text_to_client, session_id, decision.content)
+    except Exception:
+        if decision.handoff and revision == session.get("manualRevision", 0):
+            pause_automation(session)
+        raise
     if reminder:
         session.setdefault("renewalReminderSentAt", {})[reminder[0]] = time.time()
+    flow.extend(["", f"💡<b>自动回复</b>（{escape(decision.topic)}）：{escape(decision.content)}"])
     if revision == session.get("manualRevision", 0):
-        session["lastAutoReply"] = (topic, time.monotonic())
-    flow.extend(["", f"💡<b>自动回复</b>（{escape(topic)}）：{escape(reply)}"])
-    if decision.handoff:
-        pause_automation(session)
-        flow.append(f"👤 请人工跟进，自动回复暂停 {MANUAL_PAUSE_SECONDS // 60} 分钟。")
-    return True
+        sent = time.monotonic()
+        session.pop("lastMissAt", None)
+        remember_turn(session, content, decision, sent)
+        record_reply(session, decision, sent)
+        if decision.handoff:
+            summary = context_summary(session, sent, handoff_text=content) or summary
+            pause_automation(session)
+            _staff_notice(flow, f"请人工跟进，自动回复暂停 {MANUAL_PAUSE_SECONDS // 60} 分钟。", summary)
+    return "handoff" if decision.handoff else "answered"
 
 
 def event_key(data):
@@ -990,61 +1090,139 @@ def record_delivery(session, key, state):
         del events[next(iter(events))]
 
 
-async def sendMessage(data, session_info=None, decision=None):
+def _state_for(session_id):
+    session = callbackContext.bot_data.get(session_id)
+    if session is not None:
+        return session
+    if session_id in PENDING_HANDOFFS:
+        deadline, staff_topic = PENDING_HANDOFFS[session_id]
+        return {"manualUntil": deadline, "staffTopic": staff_topic}
+    return {}
+
+
+async def _notify_text(session, parts, flow, hidden):
+    """Escape each message before adding markup. Long batches stay in one thread."""
     bot = callbackContext.bot
-    botData = callbackContext.bot_data
-    sessionId = data["session_id"]
-    session = botData.get(sessionId)
-
-    key = event_key(data)
-
-    if data["type"] == "text":
-        flow = ['📠<b>消息推送</b>','']
-        decision = decision or decide_reply(data["content"], session)
-        if decision.topic == "敏感资料":
-            flow.append("🔒 消息可能含密码或验证码，内容已隐藏，请在 Crisp 核实。")
-        else:
-            flow.append(f"🧾<b>消息内容</b>：{escape(data['content'])}")
-        try:
-            if session.get("recentEvents", {}).get(key) == "answered":
-                flow.append("💬 已回复客户，本次仅补发 Telegram 通知。")
-            elif await auto_reply(sessionId, session, data["content"], decision, session_info or {}, flow):
-                record_delivery(session, key, "answered")
-        except Exception as error:
-            logging.warning("自动回复异常 session=%s type=%s", sessionId, type(error).__name__)
-            flow.append("⚠️ 自动回复失败，请人工检查会话。")
-            if decision.handoff:
-                pause_automation(session)
-        await bot.send_message(
-            groupId,
-            '\n'.join(flow),
-            message_thread_id=session["topicId"],
-            disable_web_page_preview=True,
-        )
-    elif (data["type"] == "file" and isinstance(data.get("content"), dict)
-          and str(data["content"].get("type", "")).startswith("image/") and data["content"].get("url")):
-        await bot.send_photo(
-            groupId,
-            data["content"]["url"],
-            message_thread_id=session["topicId"]
-        )
-        session["lastImageAt"] = time.monotonic()
+    count = len(parts)
+    heading = "📠<b>消息推送</b>" + (f"（合并 {count} 条）" if count > 1 else "")
+    if hidden:
+        body = "🔒 消息可能含密码、验证码或私密链接，内容已隐藏，请在 Crisp 核实。"
     else:
-        await bot.send_message(
-            groupId, "📎 客户发送了其他类型的消息，请在 Crisp 中查看。",
-            message_thread_id=session["topicId"],
-        )
-        record_delivery(session, key, "forwarded")
+        body = "\n".join(parts)
+    # Leave room for the heading and reply, and never split an HTML entity.
+    chunks = [escape(body[i:i + 1600]) for i in range(0, len(body), 1600)] or [""]
+    chunks[0] = heading + "\n\n🧾<b>消息内容</b>：" + chunks[0]
+    if flow:
+        note = "\n".join(flow)
+        if len(chunks[-1]) + len(note) > 3400:
+            chunks.append(note)
+        else:
+            chunks[-1] += "\n" + note
+    for chunk in chunks:
+        await bot.send_message(groupId, chunk, message_thread_id=session["topicId"],
+                               disable_web_page_preview=True)
+
+
+async def _mark_read(session_id, events):
+    fingerprints = [event["fingerprint"] for event in events if event.get("fingerprint") is not None]
+    if not fingerprints:
         return
-    record_delivery(session, key, "forwarded")
-    if session.get("manualUntil", 0) <= time.monotonic() and data.get("fingerprint") is not None:
-        try:
-            await asyncio.to_thread(
-                client.website.mark_messages_read_in_conversation, websiteId, sessionId,
-                {"from": "user", "origin": "chat", "fingerprints": [data["fingerprint"]]},
+    try:
+        await asyncio.to_thread(
+            client.website.mark_messages_read_in_conversation, websiteId, session_id,
+            {"from": "user", "origin": "chat", "fingerprints": fingerprints},
+        )
+    except Exception as error:
+        logging.warning("消息已转发，标记已读失败 type=%s", type(error).__name__)
+
+
+async def sendMessage(data, session_info=None, decision=None, *, events=None, plan=None):
+    session_id = data["session_id"]
+    session = callbackContext.bot_data[session_id]
+    bot = callbackContext.bot
+    events = events or [data]
+    outcome = "pending"
+    if data["type"] == "text":
+        parts = [event["content"] for event in events]
+        flow = []
+        if plan is None:
+            plan = BatchPlan(decision) if decision else plan_batch(
+                parts, session, config.get("autoreply") or {}, time.monotonic()
             )
-        except Exception as error:
-            logging.warning("消息已转发，标记已读失败 type=%s", type(error).__name__)
+        decision = plan.decision
+        hidden = decision.topic == "敏感资料"
+        prior = session.get("recentEvents", {}).get(event_key(events[0]))
+        if prior:
+            outcome = prior
+            hidden = hidden or prior == "redacted"
+            if prior == "answered":
+                flow.append("💬 已回复客户，本次仅补发 Telegram 通知。")
+            elif prior == "handled":
+                flow.append("💬 仅补发 Telegram 通知。")
+            else:
+                _staff_notice(flow, "请人工跟进，本次仅补发 Telegram 通知。", "")
+        else:
+            try:
+                if plan.start and not _held(events, session):
+                    plan.apply_boundary(session, parts, time.monotonic())
+                outcome = await auto_reply(session_id, session, plan.content(parts), decision,
+                                           session_info or {}, flow, events)
+            except Exception as error:
+                logging.warning("自动回复异常 type=%s", type(error).__name__)
+                _staff_notice(flow, "未确认答复送达，请在 Crisp 检查会话。", context_summary(session, time.monotonic()))
+            # Reserve every fingerprint before notifying Telegram. A retry may be
+            # an individual member of the original batch, including a secret.
+            for event in events:
+                record_delivery(session, event_key(event), "redacted" if hidden else outcome)
+        await _notify_text(session, parts, flow, hidden)
+    elif is_image(data):
+        session["lastImageAt"] = time.monotonic()
+        content = data.get("content")
+        # Keep photo forwarding limited to the existing file + image MIME format.
+        if (data["type"] == "file" and isinstance(content, dict)
+                and str(content.get("type", "")).startswith("image/") and content.get("url")):
+            try:
+                await bot.send_photo(groupId, content["url"], message_thread_id=session["topicId"],
+                                     caption="📷 客户截图，请结合上文查看。")
+            except Exception as error:
+                logging.warning("图片转发失败 type=%s", type(error).__name__)
+                await bot.send_message(groupId, "📎 待人工处理，图片转发失败，请在 Crisp 查看原图。",
+                                       message_thread_id=session["topicId"])
+        else:
+            await bot.send_message(groupId, "📷 客户截图，请在 Crisp 中查看原图。",
+                                   message_thread_id=session["topicId"])
+    else:
+        await bot.send_message(groupId, "📎 待人工处理，请在 Crisp 中查看客户附件。",
+                               message_thread_id=session["topicId"])
+    for event in events:
+        record_delivery(session, event_key(event), "forwarded")
+    if outcome in {"answered", "handled"} and not _held(events, session):
+        await _mark_read(session_id, events)
+
+
+async def deliver_batch(events):
+    """Single lookup and one reply per burst, serialized with profile updates."""
+    session_id = events[0]["session_id"]
+    async with SESSION_LOCKS.setdefault(session_id, asyncio.Lock()):
+        session = _state_for(session_id)
+        seen = session.get("recentEvents", {})
+        events = [item for item in events if seen.get(event_key(item)) != "forwarded"]
+        if not events:
+            return
+        data = events[0]
+        plan = None
+        if data["type"] == "text":
+            parts = [item["content"] for item in events]
+            redact = any(item.get("_redact") or seen.get(event_key(item)) == "redacted" for item in events)
+            plan = plan_batch(parts, session, config.get("autoreply") or {}, time.monotonic(), redact=redact)
+            data = dict(data, content=plan.content(parts))
+        staff_before = session.get("staffTopic")
+        session_info = await createSession(data, plan.decision if plan else None)
+        current = callbackContext.bot_data[session_id]
+        if plan and plan.decision.topic != "敏感资料" and current.get("staffTopic") != staff_before:
+            plan = plan_batch(parts, current, config.get("autoreply") or {}, time.monotonic())
+        await sendMessage(data, session_info, events=events, plan=plan)
+
 
 sio = socketio.AsyncClient(reconnection_attempts=5, logger=True)
 # Def Event Handlers
@@ -1075,26 +1253,41 @@ async def messageForward(data):
     if data["website_id"] != websiteId or data.get("from", "user") != "user":
         return
     session_id = data["session_id"]
-    # Keep turns in order within one conversation. Other sessions and operator
-    # takeovers must stay responsive while this one is awaiting a remote API.
-    async with SESSION_LOCKS.setdefault(session_id, asyncio.Lock()):
-        session = callbackContext.bot_data.get(session_id, {})
-        if session.get("recentEvents", {}).get(event_key(data)) == "forwarded":
-            return
-        decision = decide_reply(data["content"], session) if data["type"] == "text" else None
-        session_info = await createSession(data, decision)
-        await sendMessage(data, session_info, decision)
+    session = _state_for(session_id)
+    status = session.get("recentEvents", {}).get(event_key(data))
+    if status == "forwarded":
+        return
+    paused = session.get("manualUntil", 0) > time.monotonic()
+    decision = decide_reply(data["content"], session) if data["type"] == "text" else None
+    redact = decision is not None and decision.topic == "敏感资料"
+    urgent = not status and decision is not None and urgent_request(decision)
+    if urgent:
+        # Do not invalidate the original request on a duplicate RTM delivery.
+        pending = batcher.pending(session_id)
+        key = event_key(data)
+        if key is None or all(event_key(item) != key for item in pending):
+            # An urgent request splits the queue. Check for credentials split
+            # across that boundary before forwarding either half.
+            earlier_text = [e for e in pending if e["type"] == "text" and not e.get("_hold")]
+            if (decision.topic == "人工" and earlier_text
+                    and contains_secret([e["content"] for e in earlier_text] + [data["content"]])):
+                redact = True
+                for earlier in earlier_text:
+                    earlier["_redact"] = True
+            for earlier in pending:
+                earlier["_hold"] = True
+    immediate = paused or urgent or bool(status) or data["type"] != "text"
+    await batcher.submit(dict(data, _hold=paused, _redact=redact), immediate=immediate)
+
 
 @sio.on("message:received")
 async def operatorReply(data):
-    # Crisp echoes our own messages on this event too.
-    if data.get("website_id") != websiteId or data.get("from") != "operator":
-        return
-    if data.get("type") not in {"text", "file", "audio", "animation"}:
+    if data.get("website_id") != websiteId or not is_operator_reply(data):
         return
     session_id = data.get("session_id")
-    if not session_id or (data.get("user") or {}).get("nickname") == BOT_NICKNAME:
+    if not session_id:
         return
+    suppress_pending(session_id)
     session = callbackContext.bot_data.get(session_id)
     text = data.get("content") if data.get("type") == "text" else None
     if session is not None:
@@ -1102,10 +1295,13 @@ async def operatorReply(data):
     else:
         # The operator may respond before we finish creating the Telegram topic.
         now = time.monotonic()
-        for key, (deadline, _) in list(PENDING_HANDOFFS.items()):
-            if deadline <= now:
+        # A pending instruction (e.g. register before transferring a plan)
+        # can outlive the ten-minute pause, even without a Telegram topic.
+        for key, (deadline, topic) in list(PENDING_HANDOFFS.items()):
+            if deadline <= now and context_topic(now, None, 0, deadline, topic) is None:
                 del PENDING_HANDOFFS[key]
-        PENDING_HANDOFFS[session_id] = now + MANUAL_PAUSE_SECONDS, operator_topic(text)
+        previous = active_staff_topic(_state_for(session_id), now)
+        PENDING_HANDOFFS[session_id] = now + MANUAL_PAUSE_SECONDS, follow_staff_topic(text, previous)
 
 @sio.on("session:set_data")
 async def sessionDataForward(data):
@@ -1190,3 +1386,5 @@ async def shutdown(application):
             logging.warning("Crisp Socket.IO 连接未能在 5 秒内断开，继续停止服务")
         except Exception as error:
             logging.warning("停止 Crisp Socket.IO 连接时出错，继续停止服务: %s", error)
+    if batcher is not None:
+        await batcher.close()

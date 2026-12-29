@@ -26,14 +26,15 @@ class DeliveryTests(BotTestCase):
         third = self.event(3, "刷新了还是没有")
         await asyncio.gather(*(self.handler.messageForward(data) for data in [first, first, second, third]))
         self.telegram.create_forum_topic.assert_awaited_once()
-        self.assertEqual(self.lookup.call_count, 3)
-        self.assertEqual(self.telegram.send_message.await_count, 4)  # header + 3 messages
+        self.assertEqual(self.lookup.call_count, 1)
+        self.assertEqual(self.telegram.send_message.await_count, 2)  # header + one complete transcript
+        transcript = self.telegram.send_message.await_args.args[1]
+        self.assertIn("界面没有账号密码呀\n已经买了\n刷新了还是没有", transcript)
+        self.assertIn("人工跟进", transcript)
         replies = [call.args[2]["content"] for call in self.crisp.call_args_list]
-        self.assertEqual(len(replies), 3)
-        self.assertIn("使用教程", replies[0])
-        self.assertIn("订单邮箱", replies[1])
-        self.assertIn("工作人员", replies[2])
-        self.assertEqual(self.read.call_count, 2)
+        self.assertEqual(len(replies), 1)
+        self.assertIn("工作人员", replies[0])
+        self.read.assert_not_called()
         self.assertEqual(len(self.handler.SESSION_LOCKS), 0)
 
     async def test_new_message_in_another_session_not_blocked_by_slow_lookup(self):

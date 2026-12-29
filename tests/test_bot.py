@@ -74,6 +74,16 @@ class BotControlsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.session["staffTopic"])
         self.assertIn("manualUntil", self.session)
 
+    async def test_password_redaction_stays_on_during_staff_send(self):
+        observed = []
+        def during_send(*args):
+            observed.append(self.bot.handler.decide_reply("TestOnly123!", self.session).topic)
+        with patch.object(self.bot, "send_text_to_client", side_effect=during_send):
+            for text in ("密码要改成什么", "好的"):
+                self.msg.text = text
+                await self.bot.onReply(self.update, self.context)
+        self.assertEqual(observed, ["敏感资料", "敏感资料"])
+
     async def test_real_clients_construct_without_external_calls(self):
         # Catch incompatible HTTP clients using the installed packages.
         from openai.resources.models import Models

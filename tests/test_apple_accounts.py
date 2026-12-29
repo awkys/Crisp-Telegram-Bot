@@ -17,6 +17,7 @@ class BotTestCase(unittest.IsolatedAsyncioTestCase):
         # Use the same initialization boundary as the service without opening connections.
         bot = Mock(openai=None)
         bot.config = {
+            "conversation": {"mergeDelaySeconds": 0.015},
             "bot": {"groupId": 10}, "crisp": {"website": "site"}, "openai": {"payload": ""},
             "renewalReminder": {"enabled": True},
         }

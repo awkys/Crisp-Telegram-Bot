@@ -24,6 +24,12 @@ class SupplementalRulesTests(unittest.TestCase):
             "旧站权益": "之前买的怎么算",
             "账户绑定": "多账号怎么绑定",
             "注册网址": "点注册没反应",
+            "微信内打开": "在微信里打开网站注册没反应",
+            "手机注册": "手机号可以注册吗",
+            "开通与导入": "需要先买套餐才能导入吗",
+            "已连接无法访问": "能连接上但是没用",
+            "节点测速": "节点没有数字",
+            "截图范围": "要截哪里",
             "注册邮箱": "没有收到邮件",
             "网站找回": "忘了之前那个网址了",
             "下载受阻": "电脑浏览器屏蔽网页没办法下载电脑版",
@@ -42,6 +48,12 @@ class SupplementalRulesTests(unittest.TestCase):
             "连接确认": "这样就是连上了吗",
             "网络中断": "这样连接后，我的软件老是断网",
             "网络切换": "用流量可以 Wi-Fi 不行",
+            "校园网络": "会不会是校园网的问题",
+            "部分线路异常": "HY2可以，其他的都不行",
+            "应用访问": "那如果用 Claude 呢？",
+            "续费与升级": "能补差价升级到企业套餐吗",
+            "套餐对比": "VIP版和企业版延迟一样吗",
+            "原套餐核实": "重新注册我原来的年卡怎么办",
             "服务方式": "你们是 VPN 还是机场",
             "线路可用性": "有住宅 IP 吗",
             "联系方式": "有微信客服吗",
@@ -51,7 +63,7 @@ class SupplementalRulesTests(unittest.TestCase):
             "应用版本": "别人下载的是不带 Business 的",
             "配置入口": "能不能给我一个服务商信息",
             "代理设置": "一直都是选的系统代理",
-            "更新后故障": "我登录后仍然无法工作",
+            "更新后故障": "客户端升级后才出现这个",
             "网页要求登录": "现在可以打开了，但是他要登录",
             "消息找回": "怎么看不见你发的信息",
             "问题复发": "又不行了",
@@ -70,7 +82,7 @@ class SupplementalRulesTests(unittest.TestCase):
                 self.assertEqual(result.topic, topic)
                 self.assertIsInstance(result.content, str)
                 self.assertFalse(result.check_renewal)
-                self.assertEqual(result.handoff, topic in {"到期争议", "套餐补时", "催办", "多次尝试失败", "请求跟进"})
+                self.assertEqual(result.handoff, topic in {"到期争议", "套餐补时", "催办", "多次尝试失败", "请求跟进", "原套餐核实"})
 
     def test_preserve_specific_requests_and_site_rules(self):
         for text, topic in (
@@ -152,6 +164,8 @@ class SupplementalRulesTests(unittest.TestCase):
     def test_staff_request_survives_pause_but_has_a_deadline(self):
         for text, expected, hours in (
             ("请先注册新站，我给你转移套餐", "人工待迁移", 72),
+            ("已转移", "人工已迁移", 24),
+            ("给你转移好了", "人工已迁移", 24),
             ("你用的是电信还是联通", "人工网络排查", 24),
             ("请检查 App Store 登录提示", "人工账号排查", 24),
             ("重启后再试试", "人工已指导", 24),
@@ -162,7 +176,7 @@ class SupplementalRulesTests(unittest.TestCase):
             self.assertEqual(context_topic(700, None, 0, 700, expected), expected)
             self.assertEqual(context_topic(deadline - 1, None, 0, 700, expected), expected)
             self.assertIsNone(context_topic(deadline, None, 0, 700, expected))
-        for message in ("已转移", "不能给你转移", "注册但不能转移", "给你转移好了", None):
+        for message in ("还没有转移", "已转移了吗", "不能给你转移", "注册但不能转移", None):
             self.assertIsNone(operator_topic(message))
         topic = context_topic(10000, "注册", 9999, 700, "人工待迁移")
         self.assertEqual(topic, "注册")

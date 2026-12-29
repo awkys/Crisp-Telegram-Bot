@@ -3,6 +3,7 @@ import asyncio
 import os
 import yaml
 import logging
+import time
 import requests
 import mimetypes
 
@@ -12,7 +13,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, Defaults, MessageHandler, filters, ContextTypes, CallbackQueryHandler
 
 import handler
-from support import MANUAL_PAUSE_SECONDS, operator_topic, pause_automation
+from support import MANUAL_PAUSE_SECONDS, active_staff_topic, follow_staff_topic, pause_automation
 
 # Enable logging
 logging.basicConfig(
@@ -64,6 +65,18 @@ def changeButton(session_id, enabled):
     return InlineKeyboardMarkup(rows)
 
 
+def _start_staff_reply(session_id, session, text):
+    previous = active_staff_topic(session, time.monotonic())
+    topic = follow_staff_topic(text, previous)
+    handler.suppress_pending(session_id)
+    pause_automation(session)
+    # Keep password screening active even while the operator's send is pending.
+    # Other new instructions (e.g. transfer completed) require a successful send.
+    if "人工密码核实" in (previous, topic):
+        session["staffTopic"] = "人工密码核实"
+    return session["manualRevision"], topic
+
+
 async def onReply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
     if msg.chat_id != config["bot"]["groupId"]:
@@ -72,12 +85,11 @@ async def onReply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not session_id:
         return
     session = context.bot_data[session_id]
-    pause_automation(session)
-    revision = session["manualRevision"]
+    revision, topic = _start_staff_reply(session_id, session, msg.text)
     try:
         await asyncio.to_thread(send_text_to_client, session_id, msg.text)
         if session.get("manualRevision") == revision and "manualUntil" in session:
-            session["staffTopic"] = operator_topic(msg.text)
+            session["staffTopic"] = topic
     except Exception:
         await msg.reply_text("未确认送达，请在 Crisp 检查后再决定是否重发。")
 
@@ -108,8 +120,7 @@ async def handleImage(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         session = context.bot_data[session_id]
-        pause_automation(session)
-        revision = session["manualRevision"]
+        revision, topic = _start_staff_reply(session_id, session, msg.caption)
         # 获取文件下载 URL
         file = await context.bot.get_file(file_id)
         file_url = file.file_path
@@ -122,7 +133,7 @@ async def handleImage(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if msg.caption:
             await asyncio.to_thread(send_text_to_client, session_id, msg.caption)
             if session.get("manualRevision") == revision and "manualUntil" in session:
-                session["staffTopic"] = operator_topic(msg.caption)
+                session["staffTopic"] = topic
         await msg.reply_text("图片已成功发送给客户！")
 
     except Exception as e:
@@ -259,9 +270,11 @@ async def onChange(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await query.answer("该会话按钮已失效")
         return
     if action == "pause":
+        handler.suppress_pending(session_id)
         pause_automation(session)
         await query.answer(f"已暂停自动回复 {MANUAL_PAUSE_SECONDS // 60} 分钟")
     elif action == "resume":
+        handler.suppress_pending(session_id)
         session.pop("manualUntil", None)
         session.pop("staffTopic", None)
         await query.answer("已恢复自动回复")
