@@ -66,10 +66,19 @@ class SupplementalRulesTests(unittest.TestCase):
             "更新后故障": "客户端升级后才出现这个",
             "网页要求登录": "现在可以打开了，但是他要登录",
             "消息找回": "怎么看不见你发的信息",
+            "多设备登录": "如何多设备登录",
+            "手机支持": "支持手机端吗",
+            "订单问题": "我的订单",
+            "邮箱选择": "用什么邮箱",
+            "查找教程": "哪里有教",
+            "配置选项": "我这里没有看见VPN的选项，是为什么呢",
             "问题复发": "又不行了",
             "请求重发": "重新发我一份",
             "多次尝试失败": "选了也不行",
             "请求跟进": "您好，可以解决一下吗",
+            "使用保证": "包能用吗",
+            "管理范围": "现在还管理严格么",
+            "客户不满": "真是无语了你们",
             "页面提示": "小飞象怎么回事",
             "重置结果": "重置点了显示这个",
             "站点区别": "现在云猫跟兔子不一样了吗",
@@ -82,7 +91,7 @@ class SupplementalRulesTests(unittest.TestCase):
                 self.assertEqual(result.topic, topic)
                 self.assertIsInstance(result.content, str)
                 self.assertFalse(result.check_renewal)
-                self.assertEqual(result.handoff, topic in {"到期争议", "套餐补时", "催办", "多次尝试失败", "请求跟进", "原套餐核实"})
+                self.assertEqual(result.handoff, topic in {"到期争议", "套餐补时", "催办", "多次尝试失败", "请求跟进", "原套餐核实", "客户不满"})
 
     def test_preserve_specific_requests_and_site_rules(self):
         for text, topic in (

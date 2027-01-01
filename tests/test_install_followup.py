@@ -42,7 +42,10 @@ class InstallFollowupTests(unittest.TestCase):
     def test_slow_download_then_unknown_file_location(self):
         question = self.decide("它为什么下载这么慢")
         self.assertEqual(question.topic, "速度澄清")
-        self.assertEqual(self.decide("啥", question.topic), question)
+        simpler = self.decide("啥", question.topic)
+        self.assertEqual(simpler.topic, question.topic)
+        self.assertNotEqual(simpler.content, question.content)
+        self.assertIn("安装慢", simpler.content)
         step = self.decide("我说这个 App 下载的", question.topic)
         self.assertEqual(step.topic, "下载速度")
         name = self.decide("这个 App 叫什么名字？", step.topic)

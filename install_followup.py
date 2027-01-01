@@ -2,6 +2,7 @@
 
 import re
 
+from apple_accounts import STORE_SAFETY, TUTORIAL_STEPS, UPDATE_NOTICE
 from support import FAQ, Reply
 
 
@@ -9,6 +10,26 @@ _LAUNCH = {"启动排查", "安装后打不开", "电脑启动", "安装环境"}
 _DOWNLOAD = {"下载后操作", "下载安装", "客户端选择", "下载速度", "定位下载"}
 _OPEN = r"(?:打不开|点不开|启动不了|没反应|闪退|无法启动|无法运行)"
 _APP = r"(?:软件|app|客户端|应用)"
+_SOCIAL_APP = r"(?:instagram|ins|tiktok|抖音)"
+_SOCIAL_APPS = rf"{_SOCIAL_APP}(?:(?:和|与|及|、|,|/){_SOCIAL_APP})?(?:app|应用)?"
+_APP_UPDATE = re.compile(
+    r"(?:我想|想|我要|需要|可以|能不能|怎么|如何)?"
+    r"(?P<shared>用(?:教程里?的?)?共享(?:下载|苹果|apple)?(?:账号|id))?"
+    rf"(?:(?:更新|升级)(?:一下|下)?{_SOCIAL_APPS}|{_SOCIAL_APPS}(?:怎么|如何|需要|要|想)?(?:更新|升级))"
+    r"(?:吗|么)?"
+)
+_UPDATE_GUIDE = ("请在设备的官方应用商店搜索对应应用，打开应用详情页，点「更新」。"
+                 "若提示验证原下载账号，请先取消，不要反复登录，也不要卸载应用。")
+_BRAND = r"(?:兔子(?:冲浪)?|bunsurf|(?:云猫|萌猫|灵溪)(?:加速器?)?|小火箭)"
+_DEVICE = r"(?:windows|win(?:10|11)|android|安卓|mac(?:os)?|ios|iphone)"
+# compact() may join the first device directly to the email domain. Match the
+# whole report, so a question or an error after the device list still routes.
+_DEVICE_REPORT = re.compile(
+    rf"(?:(?:网站名称:?)?{_BRAND}[,;。]?)?(?:(?:注册)?邮箱:?)?"
+    r"[a-z0-9._%+-]{1,64}@[a-z0-9.-]{1,253}\.[a-z]{2,24}[,;。]?"
+    rf"(?:(?:设备系统|设备|系统):?)?{_DEVICE}(?:(?:和|及|与|、|,|/){_DEVICE}){{0,2}}"
+    r"(?:[,;。]?(?:客户端)?名称:?[\w-]{1,16}[,;。]?截图(?:就是|是|在)上面的?了?)?"
+)
 _DONE = re.compile(
     rf"(?:我|现在|已经|刚|刚刚|这个|{_APP}){{0,5}}(?:下载完了?|下好了|下载好了|安装好了|装好了)"
 )
@@ -27,8 +48,79 @@ _SAVE_FAILED = re.compile(r"(?:不能|无法)保存|保存(?:不[了成]|失败|
 _CLIENT = r"(?:小火箭|shadowrocket|clash|客户端|软件)"
 _VERSION = Reply("版本核对", "先不用卸载或重新购买。请对照原网站对应系统的教程，核对应用名称和版本。"
                  "如果名称一致，请告诉我现在能否打开应用，以及点连接后有什么提示。")
-_VERSION_DETAIL = Reply("版本核对", "如果名称和版本与教程一致，可以先用现有客户端测试，无需重复下载。"
-                        "如果不一致，请告诉我设备系统和当前应用版本，我再帮您核对。")
+_IOS_VERSION = Reply("版本核对", "先不用卸载小火箭。请对照当前站点 iOS 教程，核对指定的客户端名称和版本。"
+                     "现有版本兼容就可以继续使用。如果旧版不兼容，请按教程安装新版。")
+_VERSION_DETAIL = Reply("版本核对", "版本一致就无需重复下载。请打开现有客户端，检查能否按教程最后一步导入订阅。"
+                        "如果应用打不开或提示版本不支持，请告诉我设备系统和版本提示。")
+_ANDROID_X = Reply("应用下载", "安卓请直接在官方应用商店搜索 X（原 Twitter），核对应用名称和开发者后再安装。"
+                   "这里不提供第三方安装包链接。若搜不到，请告诉我商店名称和页面提示。")
+_NEKO_IMPORT = re.compile(
+    r"(?:我用的?是?|我的?)?(?:安卓)?nekobox(?:的|里|中|上)?"
+    r"(?:(?:没有?|没看到|没找到|找不到|看不到)首页的?|首页(?:上|里)?(?:没有?|没看到|没找到|找不到|看不到))"
+    r"(?:一键)?导入(?:这个|的)?(?:选项|按钮|入口)?[诶哎啊呀呢?,。!]*"
+    r"(?:(?:请问)?(?:是)?在哪(?:个位置|里|儿)?(?:找|可以找到)?[?,。!]*)?"
+)
+_CONNECT_QUESTION = re.compile(
+    r"(?:然后|那我?|接下来)?(?:有步骤吗[?,。!]*)?(?:是|要|可以|是不是)?直接(?:点击?)?连接(?:就行了?|就可以了?)?吗?"
+)
+_MODE_OPTIONS = re.compile(
+    r"(?:(?:小火箭|shadowrocket)的?)?(?:全局路由(?:里|里面|有|是)?[:,]?)?"
+    r"配置(?:模式)?[,、/|]?代理(?:模式)?[,、/|]?直连(?:模式)?[,、/|]?场景(?:模式)?[,。?]?"
+    r"(?:这四个|这里|我|该|要|应该|请问){0,4}(?:选(?:择)?哪一?[个种]|怎么选(?:择)?)(?:模式|选项)?[?,。!]*"
+)
+_IOS_DETAIL = re.compile(
+    r"(?:我用的|我的|手机|系统|版本|是|:){0,4}(?:ios|iphone|苹果手机)(?:系统|版本|是|:){0,3}"
+    r"(?:[0-9]{1,2}(?:\.[0-9]{1,2}){0,2})?[,。]?"
+)
+_IMPORT_NODES = re.compile(
+    r"(?:已经?|我)?(?:保存(?:好了?|了|以后|后)?[,。]?)?(?:那我?|然后|接下来|现在|要){0,3}"
+    r"(?:(?:怎么|如何|在哪[里儿]?)?(?:一键)?(?:导入|添加)(?:节点|订阅)|(?:节点|订阅)(?:怎么|如何|在哪[里儿]?)(?:导入|添加))"
+)
+
+
+def _client_setup(short, previous):
+    """Consume only an explicit menu question or a continuation of that exact step."""
+    missing = _NEKO_IMPORT.match(short)
+    if missing or previous == "客户端入口核对":
+        tail = short[missing.end():] if missing else short
+        if (_CONNECT_QUESTION.fullmatch(tail)
+                or re.fullmatch(r"(?:那我?|然后|接下来)?(?:有步骤吗|怎么操作|怎么连接)", tail)):
+            return Reply("客户端入口核对", "先确认已安装的客户端与原网站教程里的是同一款。账号登录版请先登录，等节点列表出现，"
+                         "选一个节点再点「连接」。若教程指定的是 NekoBox 且列表为空，请先按该教程导入订阅。"
+                         "不要发送账号、密码、订阅链接或二维码。")
+        if missing and not tail:
+            return Reply("客户端入口核对", "请先看原网站「使用教程」里指定的客户端是不是 NekoBox。"
+                         "如果是账号登录版，请从教程里的下载入口安装对应客户端，按教程登录后选节点连接。"
+                         "如果教程也写着 NekoBox，却找不到「首页导入」，请只告诉我教程标题和应用版本，"
+                         "不要发送密码、订阅链接或二维码。")
+
+    # A system/version can arrive before or after the question in a burst.
+    device = _IOS_DETAIL.match(short)
+    tail = short[device.end():] if device else short
+    mode = _MODE_OPTIONS.match(tail)
+    if not mode and previous not in {"配置模式选择", "iOS配置模式"}:
+        return None
+    if previous == "iOS配置模式" and re.fullmatch(r"(?:版本是?)?[0-9]{1,2}(?:\.[0-9]{1,2}){1,2}", short):
+        return Reply("确认或补充", None, silent=True)
+    if mode:
+        tail = tail[mode.end():]
+        if not device:
+            device = _IOS_DETAIL.match(tail)
+            if device:
+                tail = tail[device.end():]
+    ios = bool(device) or previous == "iOS配置模式"
+    if _IMPORT_NODES.fullmatch(tail):
+        system = " iOS " if ios else "对应系统"
+        return Reply("导入步骤", f"选「配置」并保存后，回到原网站「使用教程」，打开{system}教程，"
+                     "在最后一步点「一键导入」，确认打开客户端。更新节点列表后选一个节点连接。"
+                     "请勿发送订阅链接或二维码。")
+    if not tail and (mode or device):
+        if ios:
+            return Reply("iOS配置模式", "在 iOS 客户端的这四个选项中，选「配置」再点「保存」。"
+                         "返回首页查看节点列表。如果列表为空，按原网站 iOS 教程最后一步导入订阅即可。")
+        return Reply("配置模式选择", "在「配置、代理、直连、场景」这四项里，请选「配置」模式，"
+                     "再点「保存」。返回首页查看是否已有节点。")
+    return None
 
 
 def _import_obstacle(short, previous):
@@ -71,14 +163,87 @@ def _import_obstacle(short, previous):
     return None
 
 
-def install_followup(text, previous, answer):
+def _device_report(text):
+    """Separate a contact and system list from a question sent alongside it."""
+    report = _DEVICE_REPORT.match(text)
+    if not report or re.search(r"怎么|不能|失败|打不开|报错|无法|不了|人工|退款|密码|验证码", report.group()):
+        return None
+    tail = text[report.end():].strip("。!,")
+    if not tail:
+        return Reply("资料补充", None, silent=True)
+    issue = re.sub(r"^(?:问题|请问):?", "", tail).strip("?")
+    if re.fullmatch(rf"(?:怎么|如何|在哪[里儿]?)(?:下载|安装|下载安装){_APP}?", issue):
+        return Reply("客户端选择", "请登录购买网站，打开「使用教程」，按每台设备的系统分别下载安装对应的客户端。"
+                     "如果卡在某一步，请告诉我是哪个系统以及页面提示。")
+    if re.fullmatch(rf"{_DEVICE}(?:上的?|的)?{_APP}?(?:无法启动|启动不了|无法运行)(?:怎么办|怎么回事)?", issue):
+        return Reply("启动排查", "请确认是安装包点不开、安装后客户端无法启动，还是设备本身无法启动。"
+                     "如果是客户端，请只补充系统版本和打码后的错误提示，先不要关闭系统防护。")
+    return None
+
+
+def install_followup(text, previous, answer, device=""):
     """Return an override only for a specific action or an anchored short follow-up."""
     if answer.silent or answer.handoff:
         return None
+    if "@" in text:
+        report = _device_report(text)
+        if report:
+            return report
     short = re.sub(r"^(?:您好|你好|请问)[,。!]*", "", text).strip("。!?,啊呀呢哦")
-    original = re.fullmatch(rf"(?:原来|之前|旧版)(?:那个|的)?{_CLIENT}(?:不能用|用不了|还能用)了?吗?", short)
+    if answer.topic == "应用下载" and re.search(r"推特|twitter|(?<![a-z])x(?![a-z])", short) and (
+        re.search(r"安卓|android", short) or previous == "应用下载" and device == "安卓"
+        and not re.search(r"苹果|ios|iphone|ipad|mac|windows|电脑", short)
+    ):
+        return _ANDROID_X
+    if previous == "应用下载" and device == "安卓" and re.fullmatch(
+        r"(?:我|安卓|手机|官方|应用|商店|里面|里){0,6}(?:搜不到|搜索不到|没搜到|找不到|没有)(?:推特|twitter|x)?", short
+    ):
+        return Reply("应用下载", "请先核对商店里其他应用能否正常搜索。若只有 X 搜不到，"
+                     "可能与商店的上架范围有关。请告诉我使用的商店名称，不要安装陌生来源的 APK。")
+    # Match the whole request so an access failure after an update stays actionable.
+    update = _APP_UPDATE.fullmatch(short)
+    if update:
+        if update["shared"]:
+            return Reply("苹果账号", f"{_UPDATE_GUIDE}换用其他账号可能仍无法更新。"
+                         f"若需要查看共享下载账号，{TUTORIAL_STEPS}{UPDATE_NOTICE}{STORE_SAFETY}")
+        return Reply("应用更新", _UPDATE_GUIDE)
+    if previous in {"首次使用", "使用教程"}:
+        if re.fullmatch(r"(?:这些|这几个|这个)(?:按钮)?(?:是|要)?下载(?:还是(?:导入(?:订阅)?)?|的?吗)", short):
+            return Reply("首次使用", "请看按钮上的文字。「下载客户端」或「安装」是装软件，只选自己设备对应的版本。"
+                         "「一键导入」或「导入订阅」是把配置添加到客户端。已安装且套餐生效后，按教程导入即可，不用重复下载。")
+        if re.fullmatch(r"我?(?:已经?|刚刚?)?(?:下载|安装|装)(?:好|完)?了(?:客户端|软件)?(?:然后)?", short):
+            return Reply("安装后导入", "下载完成后，请先确认客户端已安装且能打开。套餐生效后，回到原网站对应设备的教程，"
+                         "按最后一步导入订阅。已安装的客户端不用重复下载。")
+        if re.fullmatch(r"(?:这个|那个)?按钮(?:点不动|点了没反应|打不开)", short):
+            return Reply("首次使用", "点不动的是「下载客户端」还是「一键导入」？请告诉我按钮上的文字和设备系统。")
+    if previous == "首次使用" and re.fullmatch(r"(?:是|那个)?下载客户端(?:按钮)?", short):
+        return Reply("下载安装", "请先用系统浏览器打开对应设备教程，点下载后查看浏览器的下载列表。"
+                     "若没有文件，请告诉我系统和浏览器提示。不要关闭安全防护。")
+    if previous in {"首次使用", "使用教程", "安装后导入", "下载后操作", "导入步骤"}:
+        if re.fullmatch(r"(?:我|教程里|页面上|还是){0,3}(?:找不到|没看到|看不到|没有)一键导入(?:订阅)?(?:按钮|入口)?"
+                        r"|一键导入(?:订阅)?(?:按钮|入口)?在哪(?:里|儿)?", short):
+            return Reply("导入步骤", "请在原网站的设备教程末尾核对导入方式。如果教程要求直接登录客户端，"
+                         "就不用找一键导入按钮。若仍找不到入口，请告诉我教程标题和客户端名称，不要发送订阅链接。")
+        if re.fullmatch(r"(?:是|那个)?一键导入(?:订阅)?(?:按钮)?", short):
+            return Reply("导入步骤", "请确认客户端能单独打开，再从系统浏览器里的对应设备教程点「一键导入」。"
+                         "如果点过了，请告诉我有没有跳转或出现错误，不要发送订阅链接。")
+    if re.fullmatch(r"(?:一定|必须|还需要|还用|需要)(?:要)?重新下载(?:客户端|软件|app)(?:是吗|吗|么)?", short):
+        return Reply("客户端选择", "如果现有客户端与购买网站教程里指定的应用一致且能正常打开，一般不用重新下载。"
+                     "请先看教程最后一步，重新导入并更新当前订阅。应用不同或无法启动时，请告诉我系统和应用名称。")
+    if previous == "应用版本" and re.fullmatch(r"(?:知道|那|您知道)?(?:这是|这|是)?怎么回事(?:吗|嘛)?", short):
+        return Reply("应用版本", "只凭名称还无法确定原因。请对比商店里的应用全名和开发者，"
+                     "把不同的地方告诉我即可，不用发账号信息。")
+    setup = _client_setup(short, previous)
+    if setup:
+        return setup
+    original = re.fullmatch(
+        rf"(?P<old>(?:原来|之前|旧版)(?:那个|的)?)?(?P<name>{_CLIENT})(?:不能用|用不了|还能用)了?吗?", short
+    )
     if original and ("?" in text or short.endswith("吗")):
-        return _VERSION
+        if original["name"] in {"小火箭", "shadowrocket"} and (original["old"] or previous != "版本核对"):
+            return _IOS_VERSION
+        if original["old"]:
+            return _VERSION
     if previous in {"连接故障", "已连接无法访问", "客户端选择", "网络中断", "版本核对"} and re.fullmatch(
         rf"(?:那|我|现在)?(?:需要|要不要|是不是要)(?:重新)?下载(?:一个)?新(?:版)?的(?:客户端|软件)?吗?"
         rf"(?:[?。!,]*{_CLIENT}(?:不能用|用不了)了?吗?)?", short
@@ -94,6 +259,11 @@ def install_followup(text, previous, answer):
             return _VERSION_DETAIL
         return Reply("客户端核实", "只凭应用名称还无法判断是否需要换版本。"
                      "请提供系统版本和打码后的报错，工作人员会帮您核实。请遮挡账号和订阅信息。", handoff=True)
+    if (previous == "版本核对" and answer.topic == "连接故障"
+            and re.fullmatch(r".{1,20}(?:不能用|用不了)了?吗", short)
+            and not re.search(r"网站|节点|账号|套餐|付款|订阅|网络|线路", short)):
+        return Reply("版本核对", "您指的是刚才的客户端，还是另一个应用？请告诉我应用名称，"
+                     "以及它是提示版本不兼容、打不开，还是打开后连接失败。")
     if (answer.topic in {"使用教程", "导入失败", "苹果", "未匹配", "下载后操作", "下载安装", "客户端选择"}
             and re.search(r"小火箭|shadowrocket|clash|客户端|下载的软件", short)
             and re.search(r"(?:样子|界面|软件|名称|图标).{0,10}(?:不一样|不一致|对不上)", short)):
@@ -112,10 +282,12 @@ def install_followup(text, previous, answer):
         obstacle = _import_obstacle(short, previous)
         if obstacle:
             return obstacle
-        if re.fullmatch(rf"(?:教程打不开,?)?(?:我|已经|刚|这个|{_APP}){{0,4}}(?:下载(?:完了?|好|安装)?|安装)"
+        if re.fullmatch(rf"(?:我的?)?{_BRAND}的?{_APP}(?:下载|安装)(?:好了|完了|了)(?:之?后)?[,。]?"
+                        rf"(?:点击?|点开|双击)(?:了|图标)?(?:还是|仍然|也)?没(?:有)?反应(?:是为什么|怎么回事|怎么办)?"
+                        rf"|(?:教程打不开,?)?(?:我|已经|刚|这个|{_APP}){{0,4}}(?:下载(?:完了?|好|安装)?|安装)"
                         rf"(?:完成|好了|了|完)?(?:之?后|以后)?[,。]?(?:双击|点击图标)(?:也|就)?{_OPEN}(?:程序)?"
                         rf"|(?:教程打不开,?)?我?(?:下载)?安装(?:好|完|了)?(?:之?后|以后)[,。]?(?:运行不了|无法运行|启动不了)(?:软件|程序|客户端)", short):
-            if previous in _LAUNCH and "也" in short:
+            if previous in _LAUNCH and re.search(r"也|还是|仍然", short):
                 return _STUCK
             return Reply("启动排查", "请确认是安装包双击没反应，还是安装后无法启动程序。"
                          "请告诉我设备系统和版本，有报错时请发打码截图。先不要关闭系统安全防护。")
@@ -147,7 +319,14 @@ def install_followup(text, previous, answer):
         return _SLOW
     if previous == "速度澄清":
         if short in {"啥", "什么意思", "没看懂"}:
-            return _SLOW
+            return Reply("速度澄清", "比如，安装这个 App 时进度条走得慢，请回复「安装慢」。"
+                         "已经能打开 App，连接后下载别的文件慢，请回复「连接后慢」。")
+        if short in {"安装慢", "安装时慢"}:
+            return Reply("下载速度", "请从原网站对应系统的教程进入下载页，用系统浏览器重试。"
+                         "有其他网络时可换网对比，使用手机热点会消耗流量。")
+        if short == "连接后慢":
+            return Reply("线路范围", "请用同一个文件对比两个节点的下载速度，是个别节点慢还是都慢？"
+                         "不必发送文件或下载地址。")
         if re.fullmatch(rf"(?:我说(?:的是)?)?(?:这个)?(?:{_APP}|安装包)下载(?:的|的时候|慢)", short):
             return Reply("下载速度", "如果是安装包下载慢，请先核对教程里的版本和来源，再用系统浏览器换个网络下载。"
                          "若仍很慢，请告诉我设备系统和下载停在哪一步。")

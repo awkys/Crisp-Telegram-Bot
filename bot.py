@@ -13,6 +13,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, Defaults, MessageHandler, filters, ContextTypes, CallbackQueryHandler
 
 import handler
+from navigation import staff_portal_after
 from support import MANUAL_PAUSE_SECONDS, active_staff_topic, follow_staff_topic, pause_automation
 
 # Enable logging
@@ -68,13 +69,21 @@ def changeButton(session_id, enabled):
 def _start_staff_reply(session_id, session, text):
     previous = active_staff_topic(session, time.monotonic())
     topic = follow_staff_topic(text, previous)
+    portal = staff_portal_after(session, text, time.monotonic())
     handler.suppress_pending(session_id)
     pause_automation(session)
     # Keep password screening active even while the operator's send is pending.
     # Other new instructions (e.g. transfer completed) require a successful send.
     if "人工密码核实" in (previous, topic):
         session["staffTopic"] = "人工密码核实"
-    return session["manualRevision"], topic
+    return session["manualRevision"], topic, portal
+
+
+def _finish_staff_reply(session, revision, topic, portal):
+    if session.get("manualRevision") == revision and "manualUntil" in session:
+        session["staffTopic"] = topic
+        if portal:
+            session["staffPortal"] = portal
 
 
 async def onReply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -85,11 +94,10 @@ async def onReply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not session_id:
         return
     session = context.bot_data[session_id]
-    revision, topic = _start_staff_reply(session_id, session, msg.text)
+    instruction = _start_staff_reply(session_id, session, msg.text)
     try:
         await asyncio.to_thread(send_text_to_client, session_id, msg.text)
-        if session.get("manualRevision") == revision and "manualUntil" in session:
-            session["staffTopic"] = topic
+        _finish_staff_reply(session, *instruction)
     except Exception:
         await msg.reply_text("未确认送达，请在 Crisp 检查后再决定是否重发。")
 
@@ -120,7 +128,7 @@ async def handleImage(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         session = context.bot_data[session_id]
-        revision, topic = _start_staff_reply(session_id, session, msg.caption)
+        instruction = _start_staff_reply(session_id, session, msg.caption)
         # 获取文件下载 URL
         file = await context.bot.get_file(file_id)
         file_url = file.file_path
@@ -132,8 +140,7 @@ async def handleImage(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await asyncio.to_thread(send_image_to_client, session_id, uploaded_url, filename, mime_type)
         if msg.caption:
             await asyncio.to_thread(send_text_to_client, session_id, msg.caption)
-            if session.get("manualRevision") == revision and "manualUntil" in session:
-                session["staffTopic"] = topic
+            _finish_staff_reply(session, *instruction)
         await msg.reply_text("图片已成功发送给客户！")
 
     except Exception as e:
@@ -277,6 +284,9 @@ async def onChange(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         handler.suppress_pending(session_id)
         session.pop("manualUntil", None)
         session.pop("staffTopic", None)
+        session.pop("staffPortal", None)
+        session.pop("loginNotice", None)
+        session.pop("handoffReceipt", None)
         await query.answer("已恢复自动回复")
     elif action in {"True", "False"} and openai is not None:
         # Replaying the same button must not undo the first click.

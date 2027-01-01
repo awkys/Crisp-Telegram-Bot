@@ -132,8 +132,7 @@ class SessionFlowTests(BotTestCase):
             await operator_event("other", "你好")
             for key, text, topic in (("migration", "注册好了", "迁移核实"),
                                      ("password", "TestOnly123", "敏感资料")):
-                until, staff = pending[key]
-                result = self.handler.decide_reply(text, {"manualUntil": until, "staffTopic": staff})
+                result = self.handler.decide_reply(text, pending[key])
                 self.assertEqual(result.topic, topic)
             clock.monotonic.return_value = 1000 + STAFF_REQUEST_SECONDS
             await operator_event("other", "你好")

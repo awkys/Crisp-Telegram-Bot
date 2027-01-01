@@ -170,12 +170,28 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(batches["客户文字批次"], 9)
         self.assertEqual(batches["拟发送答复（含转人工）"], 5)
         self.assertEqual(batches["重复被拦"], 3)
+        self.assertEqual(batches["2小时内再次拟发送相同话术（含10分钟内）"], {"普通答复": 2, "转人工确认": 0})
         self.assertEqual(batches["待人工复核线索（非错误数）"], {
             "10分钟内再次拟发送相同话术": 1,
             "重复被拦且含失败或催办": 2,
         })
         for private in ("机密话术", "示例甲", "示例乙", "还是失败"):
             self.assertNotIn(private, str(batches))
+
+    def test_two_hour_review_only_counts_visible_handoffs_before_deadline(self):
+        self.end = datetime.fromtimestamp(16000, timezone.utc)
+        self.config["conversation"] = {"mergeDelaySeconds": 0}
+        # The second nudge is staff-only. A staff intervention does not erase
+        # the review trail, and an exact two-hour gap starts a new window.
+        self.client.get.side_effect = [
+            page([{"session_id": "a"}]),
+            page([dict(message(8_411_000), content="人工"), dict(message(1_211_000), content="人工"),
+                  dict(message(611_000, "operator"), content="请发客户端截图"), dict(message(601_000), content="人工"),
+                  dict(message(1000), content="人工")]),
+        ]
+        result = self.run_audit()["按会话合并回放"]
+        self.assertEqual(result["静默转人工"], 1)
+        self.assertEqual(result["2小时内再次拟发送相同话术（含10分钟内）"], {"普通答复": 0, "转人工确认": 1})
 
     def test_batch_attachments_provide_context_without_counting_as_text(self):
         self.client.get.side_effect = [

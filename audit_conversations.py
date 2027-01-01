@@ -15,9 +15,12 @@ import yaml
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from dialogue import is_resolved, remember_turn
+from dialogue import duplicate_operator_event, is_resolved, observe_paused_turn, remember_turn
+from navigation import record_operator
 from replay import replay_session
-from support import APPLE_TOPICS, BOT_NICKNAME, compact, is_placeholder, payment_context_at, record_handoff, route
+from support import (
+    APPLE_TOPICS, BOT_NICKNAME, compact, is_operator_reply, is_placeholder, payment_context_at, record_handoff, route,
+)
 from turns import is_repeat, plan_turn, record_reply
 
 BEIJING = timezone(timedelta(hours=8))
@@ -99,7 +102,7 @@ def messages(client, url, start_ms, end_ms, counts):
         counts["消息页"] += 1
         for item in batch:
             timestamp = item["timestamp"]
-            key = (timestamp, item["fingerprint"])
+            key = (item.get("from"), timestamp, item["fingerprint"])
             if start_ms <= timestamp < end_ms and key not in seen:
                 seen.add(key)
                 yield item
@@ -111,6 +114,16 @@ def messages(client, url, start_ms, end_ms, counts):
         if oldest >= before:
             raise RuntimeError("消息分页没有前进")
         before = oldest
+
+
+def _keep_for_replay(item):
+    if item["type"] != "text" or not is_placeholder(item.get("content")):
+        return True
+    # A named staff event still ends the current batch and starts the pause.
+    # Without an author the hidden message could equally be an old bot reply.
+    nickname = (item.get("user") or {}).get("nickname")
+    return (is_operator_reply(item) and isinstance(nickname, str)
+            and bool(nickname.strip()) and not is_placeholder(nickname))
 
 
 def review_bot_replies(history, rules, signals):
@@ -125,7 +138,7 @@ def review_bot_replies(history, rules, signals):
             continue
         text = item.get("content")
         nickname = (item.get("user") or {}).get("nickname")
-        if not nickname or not isinstance(text, str) or is_placeholder(text):
+        if not nickname or not isinstance(text, str) or not _keep_for_replay(item):
             continue
         if nickname != BOT_NICKNAME:
             last_staff = item["timestamp"]
@@ -164,7 +177,9 @@ def review_session(items, rules, counts, topics, context_counts, signals=None):
     pause_source = None
     text_count = missed = 0
     has_customer_text = False
-    history = sorted(items, key=lambda message: message["timestamp"])
+    operator_events = {}
+    history = [item for item in sorted(items, key=lambda message: message["timestamp"])
+               if not (is_operator_reply(item) and duplicate_operator_event(operator_events, item))]
     if signals is not None:
         review_bot_replies(history, rules, signals)
     for item in history:
@@ -175,9 +190,8 @@ def review_session(items, rules, counts, topics, context_counts, signals=None):
                 counts["客服文字（含机器人）"] += 1
                 if is_placeholder(item.get("content")):
                     counts["客服文字占位"] += 1
-            if (item["type"] in {"text", "file", "animation", "audio"}
-                    and (item.get("user") or {}).get("nickname") != BOT_NICKNAME):
-                record_handoff(session, item.get("content") if item["type"] == "text" else None, now)
+            if is_operator_reply(item) and _keep_for_replay(item):
+                record_operator(session, item.get("content") if item["type"] == "text" else None, now)
                 pause_source = "人工回复后暂停"
             continue
         if item["from"] != "user":
@@ -205,11 +219,14 @@ def review_session(items, rules, counts, topics, context_counts, signals=None):
             context_counts["未匹配首问"] += int(unmatched)
         text_count += 1
         if now < session.get("manualUntil", 0):
+            observe_paused_turn(session, content)
             context_counts["人工暂停期内的文字"] += 1
             context_counts[pause_source] += 1
             context_counts["暂停期内未匹配"] += int(unmatched)
             continue
         decision = plan_turn([content], session, rules, now)
+        if decision.topic == "未匹配":
+            session.pop("staffPortal", None)
         if unmatched:
             if decision.silent:
                 context_counts["上文识别为静默"] += 1
@@ -220,11 +237,16 @@ def review_session(items, rules, counts, topics, context_counts, signals=None):
         if decision.silent:
             if decision.handoff:
                 context_counts["静默转人工"] += 1
-                record_handoff(session, None, now)
+                record_handoff(session, None, now, decision=decision)
                 pause_source = "规则转人工后暂停"
                 continue
             remember_turn(session, content, decision, now)
-            context_counts["资料补充静默" if decision.topic in {"资料补充", "敏感资料"} else "确认或致谢"] += 1
+            if decision.topic in {"确认或致谢", "确认或补充"}:
+                context_counts["确认或致谢"] += 1
+            elif decision.topic in {"资料补充", "敏感资料"}:
+                context_counts["资料补充静默"] += 1
+            else:
+                context_counts["保留待核实"] += 1
             continue
         if decision.topic != baseline.topic:
             context_counts["上文改变分类"] += 1
@@ -239,7 +261,7 @@ def review_session(items, rules, counts, topics, context_counts, signals=None):
             context_counts["上文避免续费检查"] += 1
         if decision.handoff:
             context_counts["模拟转人工提示"] += 1
-            record_handoff(session, None, now)
+            record_handoff(session, None, now, decision=decision)
             pause_source = "规则转人工后暂停"
         elif isinstance(decision.content, str):
             repeat = is_repeat(session, decision, now)
@@ -266,7 +288,7 @@ _FAILURE_OR_CHASE = re.compile(
 
 def review_batches(history, rules, report):
     """Count text batches only. Attachments still delimit batches and inform follow-ups."""
-    visible = [item for item in history if not (item["type"] == "text" and is_placeholder(item.get("content")))]
+    visible = [item for item in history if _keep_for_replay(item)]
     signals = report["待人工复核线索（非错误数）"]
     sent = {}
     for row in replay_session(visible, rules, delay=report["合并等待秒数"]):
@@ -278,16 +300,22 @@ def review_batches(history, rules, report):
         report["合并批次"] += int(len(parts) > 1)
         if any(is_resolved(part) for part in parts):
             sent.clear()
-        report["转人工"] += int(row["handoff"])
+        if row["handoff"]:
+            report["转人工"] += 1
+            report["转人工按主题（含静默）"][row["topic"]] += 1
         if row["reply"] is not None:
             report["拟发送答复（含转人工）"] += 1
             key = compact(row["reply"])
             stamp = row["timestamp"]
-            if key in sent and stamp - sent[key] < 600_000:
-                signals["10分钟内再次拟发送相同话术"] += 1
+            if key in sent and stamp - sent[key] < 7_200_000:
+                repeats = report["2小时内再次拟发送相同话术（含10分钟内）"]
+                repeats["转人工确认" if row["handoff"] else "普通答复"] += 1
+                if stamp - sent[key] < 600_000:
+                    signals["10分钟内再次拟发送相同话术"] += 1
             sent[key] = stamp
         elif row["handoff"]:
             report["静默转人工"] += 1
+            report["静默转人工按主题"][row["topic"]] += 1
         elif row["repeat"]:
             report["重复被拦"] += 1
             if _FAILURE_OR_CHASE.search(compact("".join(parts))):
@@ -298,6 +326,7 @@ def review_batches(history, rules, report):
             report["确认或致谢静默"] += 1
         else:
             report["未答待人工"] += 1
+            report["未答待人工按主题"][row["topic"]] += 1
 
 
 def audit(client, config, start, end):
@@ -307,11 +336,13 @@ def audit(client, config, start, end):
     if not math.isfinite(delay) or delay < 0:
         raise ValueError("合并等待秒数须为非负有限数值")
     batches = {
-        "统计口径": "按历史消息时间模拟秒级合并，剔除占位文字，附件只用于判断上下文。"
+        "统计口径": "按历史消息时间模拟秒级合并，忽略占位文字，保留可识别的人工介入时间，附件只用于判断上下文。"
                     "假设关闭 AI，不核验套餐，不模拟网络或投递延迟。复核线索不代表线上回复质量。",
         "合并等待秒数": delay,
         "客户文字批次": 0, "合并批次": 0, "拟发送答复（含转人工）": 0, "转人工": 0, "静默转人工": 0,
         "暂停": 0, "重复被拦": 0, "确认或致谢静默": 0, "未答待人工": 0,
+        "转人工按主题（含静默）": Counter(), "静默转人工按主题": Counter(), "未答待人工按主题": Counter(),
+        "2小时内再次拟发送相同话术（含10分钟内）": {"普通答复": 0, "转人工确认": 0},
         "待人工复核线索（非错误数）": {
             "10分钟内再次拟发送相同话术": 0,
             "重复被拦且含失败或催办": 0,

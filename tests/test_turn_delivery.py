@@ -110,6 +110,34 @@ class TurnDeliveryTests(BotTestCase):
         self.assertIn("已尝试 重启", self.notice)
         self.assertNotIn("dialogue", self.session)
 
+    async def test_clarification_then_charge_keeps_the_handoff_unread(self):
+        await self.burst("付款页面显示二维码失效")
+        await self.burst("我试好几次了")
+        self.assertIn("先暂停支付", self.reply)
+        self.assertNotIn("manualUntil", self.session)
+        self.assertEqual(self.read.call_count, 2)
+        await self.burst("已经扣了两次")
+        self.assertIn("请勿再次支付", self.reply)
+        self.assertIn("待人工处理", self.notice)
+        self.assertIn("manualUntil", self.session)
+        await self.burst("订单还没有生效")
+        self.assertEqual(self.crisp.call_count, 3)
+        self.assertEqual(self.read.call_count, 2)
+
+    async def test_store_failure_after_clarification_preserves_staff_takeover(self):
+        await self.burst("怎么登不上外区id")
+        self.assertIn("每30分钟", self.reply)
+        await self.burst("我没到期啊")
+        self.assertIn("锁定", self.reply)
+        self.assertNotIn("每30分钟", self.reply)
+        self.assertNotIn("manualUntil", self.session)
+        await self.burst("显示账户被锁定")
+        self.assertIn("待人工处理", self.notice)
+        self.assertIn("manualUntil", self.session)
+        self.assertEqual(self.read.call_count, 2)
+        self.assertEqual(self.crisp.call_count, 3)
+        self.assertNotIn("renewalReminderSentAt", self.session)
+
     async def test_repeat_across_a_greeting_does_not_suppress_an_escalation(self):
         await self.burst("苹果账号", "苹果账号")
         await self.burst("在吗")

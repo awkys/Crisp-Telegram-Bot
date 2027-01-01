@@ -11,6 +11,8 @@ class SensitiveRoutingTests(unittest.TestCase):
             "验证码 123 456", "验证码１２３４５６", "验证码\n123456",
             "账号 demo@example.org\n密码 TestOnly123!", "新密码TestOnly123!",
             "demo@example.org\nTestOnly123!", "Apple ID demo@example.org TestOnly123!",
+            "demo@example.org\nTestOnly$123\n网站打不开",
+            "demo@example.org\r\nTestOnly123!\r\n帮我看看",
             "密码=TestOnly123!", "口令：Example123", "Password: TestOnly123!",
             "订阅链接 https://example.org/sub?token=Example123",
             "https://example.org/api/sub?type=1&ACCESS_TOKEN=Example123 导入失败",

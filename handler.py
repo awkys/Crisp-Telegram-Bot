@@ -16,10 +16,11 @@ import yaml
 from telegram.ext import ContextTypes
 
 from batching import MessageBatcher
-from dialogue import context_summary, remember_turn
+from dialogue import context_summary, duplicate_operator_event, observe_paused_turn, remember_turn
+from navigation import active_staff_portal, live_links, profile_site, record_operator, source_site
 from support import (
-    BOT_NICKNAME, MANUAL_PAUSE_SECONDS, REPEAT_SECONDS, Reply, active_staff_topic, compact, context_topic,
-    follow_staff_topic, is_image, is_operator_reply, pause_automation, payment_context_at, route,
+    BOT_NICKNAME, MANUAL_PAUSE_SECONDS, REPEAT_SECONDS, Reply, compact, context_topic,
+    is_image, is_operator_reply, pause_automation, payment_context_at, record_handoff, route,
 )
 from turns import (
     EMAIL_PATTERN, MULTI_MISS_REPLY, BatchPlan, contains_secret, is_repeat, plan_batch, plan_turn,
@@ -45,6 +46,9 @@ USER_LOOKUP_EXAMPLE_CACHE = None
 EXAMPLE_CONFIG_CACHE = None
 PENDING_SESSION_EMAILS = {}
 PENDING_HANDOFFS = {}
+# Shared across topic creation so a redelivered staff event cannot pause the
+# same conversation twice when it first arrived before the topic existed.
+OPERATOR_EVENTS = {}
 DB_TIMEOUTS = {
     "connect_timeout": 3,
     "read_timeout": 5,
@@ -866,7 +870,48 @@ def build_session_info(sessionId, fallback_email=None):
         "email": email,
         "contact_email": contact_email,
         "db_profiles": db_profiles,
+        "site": source_site(metas, conversation.get("meta"), conversation),
     }
+
+
+_page_retry_after = 0
+
+
+def _conversation_site(session_id):
+    """Optional Crisp pages scope. Never log or save visited URLs."""
+    global _page_retry_after
+    credentials = config.get("crisp") or {}
+    if (not credentials.get("id") or not credentials.get("key") or time.monotonic() < _page_retry_after
+            or not re.fullmatch(r"session_[a-zA-Z0-9_-]+", session_id)):
+        return None
+    try:
+        response = requests.get(
+            f"{CRISP_API_BASE_URL}/website/{websiteId}/conversation/{session_id}/pages/1",
+            auth=(credentials["id"], credentials["key"]), headers={"X-Crisp-Tier": "plugin"},
+            timeout=(2, 3), allow_redirects=False,
+        )
+        if response.status_code in (401, 403, 429):
+            _page_retry_after = time.monotonic() + 600
+            logging.warning("Crisp 来源页暂不可用 HTTP %s，10 分钟内跳过查询", response.status_code)
+        if response.status_code not in (200, 206):
+            return None
+        pages = response.json().get("data")
+        if not isinstance(pages, list):
+            return None
+        # Use the latest page only. A previous brand can belong to a migration.
+        latest = max((p for p in pages if isinstance(p, dict)), key=lambda p: p.get("timestamp") or 0, default=None)
+        return source_site(latest)
+    except (requests.RequestException, TypeError, ValueError, AttributeError):
+        logging.warning("Crisp 来源页读取失败，改用会话已有信息")
+        return None
+
+
+def _resolve_entry(request, session_id, info, events):
+    site = request.site or source_site(*reversed(events)) or info.get("site")
+    if not site and not request.ambiguous:
+        site = _conversation_site(session_id) or profile_site(info)
+    return request.render(site, lookup=live_links)
+
 
 def getMetas(sessionId, fallback_email=None):
     return build_session_info(sessionId, fallback_email)["message"]
@@ -914,8 +959,7 @@ async def createSession(data, decision=None):
             'email': message_email
         }
         session = botData[sessionId]
-        if sessionId in PENDING_HANDOFFS:
-            session["manualUntil"], session["staffTopic"] = PENDING_HANDOFFS.pop(sessionId)
+        session.update(PENDING_HANDOFFS.pop(sessionId, {}))
     else:
         try:
             await bot.edit_message_text(
@@ -937,6 +981,7 @@ def suppress_pending(session_id):
     if batcher is not None:
         for item in batcher.pending(session_id):
             item["_hold"] = True
+            item["_before_takeover"] = True
         batcher.release(session_id)
 
 
@@ -989,24 +1034,40 @@ async def _model_reply(session, content, summary):
     return Reply("AI", answer), None
 
 
-async def auto_reply(session_id, session, content, decision, session_info, flow, events):
+async def auto_reply(session_id, session, content, decision, session_info, flow, events, entry=None):
     """Return the delivery state, separately from whether Telegram was notified."""
     now = time.monotonic()
     revision = session.get("manualRevision", 0)
     if _held(events, session):
+        if session.get("manualUntil", 0) > now and not any(item.get("_before_takeover") for item in events):
+            observe_paused_turn(session, content)
         flow.append("👤 人工跟进中，自动回复已暂停。")
         return "pending"
+    if entry:
+        decision = await asyncio.to_thread(_resolve_entry, entry, session_id, session_info, events)
+        if revision != session.get("manualRevision", 0) or _held(events, session):
+            flow.append("👤 人工已介入，取消待发入口。")
+            return "pending"
+        now = time.monotonic()
     summary = context_summary(session, now)
     if decision.silent:
         if decision.handoff:
-            pause_automation(session)
-            _staff_notice(flow, f"客户请求人工，自动回复暂停 {MANUAL_PAUSE_SECONDS // 60} 分钟。请在 Crisp 核实。", summary)
+            record_handoff(session, None, now, decision=decision)
+            reason = {"登录安全复查": "客户再次反馈登录风险，未重复发送安全提示",
+                      "登录复查": "客户在提交截图后追问登录问题，请查看原图",
+                      "催办": "客户催问已有请求，请查看前文",
+                      "进度核实": "客户追问处理进度或已补充资料",
+                      "跟进核实": "客户反馈此前问题仍未解决",
+                      "仍未解决": "客户反馈此前问题仍未解决"}.get(decision.topic, "客户请求人工")
+            _staff_notice(flow, f"{reason}，自动回复暂停 {MANUAL_PAUSE_SECONDS // 60} 分钟。请在 Crisp 核实。", summary)
             return "handoff"
         remember_turn(session, content, decision, now)
         if decision.topic in {"确认或致谢", "确认或补充"} and any(c.isalnum() for c in content):
             return "handled"
         if decision.topic == "资料补充":
             _staff_notice(flow, "客户补充了信息，未重复提问。", context_summary(session, now))
+        elif decision.topic == "情绪反馈":
+            _staff_notice(flow, "客户表达不满并表示不再使用，请结合上文判断是否需要跟进。", summary)
         elif decision.topic == "待核实":
             _staff_notice(flow, "客户更正或补充了问题，请结合上文判断。", summary)
         else:
@@ -1069,7 +1130,7 @@ async def auto_reply(session_id, session, content, decision, session_info, flow,
         record_reply(session, decision, sent)
         if decision.handoff:
             summary = context_summary(session, sent, handoff_text=content) or summary
-            pause_automation(session)
+            record_handoff(session, None, sent, decision=decision)
             _staff_notice(flow, f"请人工跟进，自动回复暂停 {MANUAL_PAUSE_SECONDS // 60} 分钟。", summary)
     return "handoff" if decision.handoff else "answered"
 
@@ -1094,10 +1155,7 @@ def _state_for(session_id):
     session = callbackContext.bot_data.get(session_id)
     if session is not None:
         return session
-    if session_id in PENDING_HANDOFFS:
-        deadline, staff_topic = PENDING_HANDOFFS[session_id]
-        return {"manualUntil": deadline, "staffTopic": staff_topic}
-    return {}
+    return PENDING_HANDOFFS.get(session_id, {})
 
 
 async def _notify_text(session, parts, flow, hidden):
@@ -1163,10 +1221,10 @@ async def sendMessage(data, session_info=None, decision=None, *, events=None, pl
                 _staff_notice(flow, "请人工跟进，本次仅补发 Telegram 通知。", "")
         else:
             try:
-                if plan.start and not _held(events, session):
+                if not _held(events, session):
                     plan.apply_boundary(session, parts, time.monotonic())
                 outcome = await auto_reply(session_id, session, plan.content(parts), decision,
-                                           session_info or {}, flow, events)
+                                           session_info or {}, flow, events, plan.entry)
             except Exception as error:
                 logging.warning("自动回复异常 type=%s", type(error).__name__)
                 _staff_notice(flow, "未确认答复送达，请在 Crisp 检查会话。", context_summary(session, time.monotonic()))
@@ -1285,23 +1343,23 @@ async def operatorReply(data):
     if data.get("website_id") != websiteId or not is_operator_reply(data):
         return
     session_id = data.get("session_id")
-    if not session_id:
+    if not session_id or duplicate_operator_event(OPERATOR_EVENTS, data):
         return
     suppress_pending(session_id)
     session = callbackContext.bot_data.get(session_id)
     text = data.get("content") if data.get("type") == "text" else None
-    if session is not None:
-        pause_automation(session, text)
-    else:
+    now = time.monotonic()
+    if session is None:
         # The operator may respond before we finish creating the Telegram topic.
-        now = time.monotonic()
         # A pending instruction (e.g. register before transferring a plan)
         # can outlive the ten-minute pause, even without a Telegram topic.
-        for key, (deadline, topic) in list(PENDING_HANDOFFS.items()):
-            if deadline <= now and context_topic(now, None, 0, deadline, topic) is None:
+        for key, pending in list(PENDING_HANDOFFS.items()):
+            deadline = pending["manualUntil"]
+            if (deadline <= now and context_topic(now, None, 0, deadline, pending["staffTopic"]) is None
+                    and not active_staff_portal(pending, now)):
                 del PENDING_HANDOFFS[key]
-        previous = active_staff_topic(_state_for(session_id), now)
-        PENDING_HANDOFFS[session_id] = now + MANUAL_PAUSE_SECONDS, follow_staff_topic(text, previous)
+        session = PENDING_HANDOFFS.setdefault(session_id, {})
+    record_operator(session, text, now)
 
 @sio.on("session:set_data")
 async def sessionDataForward(data):

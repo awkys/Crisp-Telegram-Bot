@@ -7,7 +7,8 @@ Historical bot messages are excluded so they cannot seed the new bot's memory.
 
 import math
 
-from dialogue import context_summary, decide_turn, remember_turn
+from dialogue import context_summary, decide_turn, duplicate_operator_event, observe_paused_turn, remember_turn
+from navigation import record_operator, site_for_url, source_site
 from support import REPEAT_SECONDS, is_image, is_operator_reply, payment_context_at, record_handoff
 from turns import MULTI_MISS_REPLY, contains_secret, is_repeat, plan_batch, record_reply, skip_model, urgent_request
 
@@ -63,12 +64,14 @@ def _history(items):
     return sorted(rows)
 
 
-def replay_session(items, rules, *, delay=2.0, max_wait=6.0, max_count=8):
+def replay_session(items, rules, *, delay=2.0, max_wait=6.0, max_count=8, site_url=None):
     """Return per-batch decisions for one conversation. Delays are in seconds.
 
     Each input item is a Crisp message with timestamp (integer milliseconds),
     from, type and content. An operator message counts as a human intervention
     unless user.nickname identifies the bot. Attachments need only their MIME type.
+    site_url or a user event's last_page selects the local navigation snapshot.
+    Neither live portal pages nor visitor records are requested during replay.
     Returned rows contain original zero-based indices, decision timestamp (ms),
     outcome (answered, handoff, handled, pending or paused), topic, handoff,
     repeat, reply and the structured summary. No customer text is copied out.
@@ -78,7 +81,7 @@ def replay_session(items, rules, *, delay=2.0, max_wait=6.0, max_count=8):
     if not isinstance(max_count, int) or max_count < 1:
         raise ValueError("Batch size must be a positive integer")
     delay_ms, wait_ms = round(delay * 1000), round(max_wait * 1000)
-    session, seen = {}, {}
+    session, seen, operator_events = {}, {}, {}
     results, pending = [], []
     deadline = None
 
@@ -87,10 +90,13 @@ def replay_session(items, rules, *, delay=2.0, max_wait=6.0, max_count=8):
             return
         now = stamp / 1000
         parts = [row[2]["content"] for row in pending]
-        plan = plan_batch(parts, session, rules, now, redact=redact or any(row[3] for row in pending))
+        site = source_site(*(row[2] for row in reversed(pending))) or site_for_url(site_url)
+        plan = plan_batch(parts, session, rules, now, redact=redact or any(row[3] for row in pending), site=site)
         decision = plan.decision
         content = plan.content(parts)
         if hold or session.get("manualUntil", 0) > now:
+            if not hold:
+                observe_paused_turn(session, content)
             outcome, repeat = "paused", False
         else:
             plan.apply_boundary(session, parts, now)
@@ -104,7 +110,7 @@ def replay_session(items, rules, *, delay=2.0, max_wait=6.0, max_count=8):
             "summary": summary,
         })
         if handoff:
-            record_handoff(session, None, now)
+            record_handoff(session, None, now, decision=decision)
         pending.clear()
 
     for stamp, index, item in _history(items):
@@ -113,7 +119,9 @@ def replay_session(items, rules, *, delay=2.0, max_wait=6.0, max_count=8):
         now = stamp / 1000
         source, kind = item.get("from"), item.get("type")
         if is_operator_reply(item):
-            record_handoff(session, item.get("content") if kind == "text" else None, now)
+            if duplicate_operator_event(operator_events, item):
+                continue
+            record_operator(session, item.get("content") if kind == "text" else None, now)
             # The operator updates the topic before the released batch can run.
             flush(stamp, hold=True)
             continue

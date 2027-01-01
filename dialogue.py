@@ -4,12 +4,15 @@ import re
 from dataclasses import dataclass, replace
 from typing import Optional
 
-from apple_accounts import TUTORIAL_STEPS, UPDATE_NOTICE
+from apple_accounts import STORE_SAFETY, TUTORIAL_STEPS, UPDATE_NOTICE
+from handoff_followup import before_handoff, clarification_result
 from install_followup import install_followup
+from navigation import EntryReply
 from network_followup import network_followup
 from support import (
     APPLE_TOPICS, CONTEXT_SECONDS, EXPIRY_DISPUTE, IMAGE_CONTEXT_SECONDS, NETWORK_TOPICS,
-    PAYMENT_TOPICS, STORE_REVIEW, WEBSITE_LOGIN_REPLY, Reply, after_transfer, compact, context_topic,
+    PAYMENT_TOPICS, STAFF_FOLLOW_UP_SECONDS, STAFF_REQUEST_SECONDS, STORE_LOCATION, STORE_REVIEW, WEBSITE_LOGIN_REPLY,
+    Reply, after_transfer, compact, context_topic,
     network_resolved, payment_context_at, route,
 )
 
@@ -23,6 +26,7 @@ class _Memory:
     carrier: str = ""
     attempts: tuple = ()
     symptom: str = ""
+    entry: Optional[tuple] = None
 
 
 # Only these locally defined labels can enter the summary sent to staff/the model.
@@ -30,20 +34,21 @@ _SETUP = NETWORK_TOPICS | {
     "使用教程", "恢复客户端", "开通与导入", "人工指导导入", "导入操作确认", "安装后导入",
     "订阅操作", "导入状态核对", "安装环境", "下载页面", "下载后操作", "下载安装",
     "启动排查", "网络变化", "设备对比", "地区补充", "人工已迁移",
-    "下载受阻", "客户端选择", "速度澄清", "下载速度", "线路列表", "连接步骤",
-    "应用访问", "问题澄清", "首次使用", "如何使用", "定位下载", "电脑启动", "安装后打不开",
-    "导入保存", "配置授权", "版本核对",
+    "下载受阻", "客户端选择", "应用版本", "速度澄清", "下载速度", "线路列表", "连接步骤",
+    "应用访问", "应用下载", "应用更新", "问题澄清", "首次使用", "如何使用", "定位下载", "电脑启动", "安装后打不开",
+    "导入保存", "配置授权", "版本核对", "客户端入口核对", "配置模式选择", "iOS配置模式",
 }
 _KNOWN = _SETUP | APPLE_TOPICS | PAYMENT_TOPICS | {
     "登录提醒", "验证码", "网站密码", "登录排查", "网站登录", "商店退出", "商店验证",
-    "网站账号核对", "原站登录", "登录异常", "账号确认", "商店验证提示", "个人苹果账号",
+    "网站账号核对", "原站登录", "登录异常", "账号确认", "商店验证提示", "系统验证确认", "个人苹果账号",
     "套餐迁移", "迁移前确认", "续费提醒", "流量核对", "套餐咨询", "套餐对比", "注册",
     "人工待迁移", "人工账号排查", "人工浏览器排查", "人工已指导", "人工跟进", "先前排查",
     "人工优惠说明", "人工密码核实", "微信内打开", "网页要求登录", "苹果", "商店下载费用",
-    "网站找回", "网站入口", "订单凭证", "流量与周期", "旧站权益", "密码查询", "退款",
+    "网站找回", "网站入口", "订单凭证", "流量与周期", "旧站权益", "密码查询", "退款", "注销",
+    "请求重发", "支付状态确认", "过期对象确认", "明细范围", "人工已重置", "登录状态核对", "验证码来源",
     "套餐规格", "套餐速率", "月付周期", "价格", "注册网址", "注册邮箱", "登录安全核实",
-    "开通前咨询", "商店语言", "商店搜索", "流量结转", "设备限制", "登录位置确认", "密码链接排查",
-    "购买入口",
+    "开通前咨询", "服务范围", "商店语言", "商店搜索", "流量结转", "设备限制", "登录位置确认", "密码链接排查",
+    "购买入口", "确认网站", "网站主站", "网站备用入口", "入口与客户端", "入口确认", "多账号确认", "账号购买核对", "重新注册核实",
 }
 _DEVICES = {
     "iOS": r"苹果手机|苹果平板|iphone|ipad|ios",
@@ -52,10 +57,11 @@ _DEVICES = {
     "macOS": r"苹果电脑|mac(?:os|book)?",
 }
 _CARRIERS = ("移动", "联通", "电信", "广电")
-_CARRIER = re.compile(r"(?<!不是)(?<!非)(?:中国)?(" + "|".join(_CARRIERS) + r")(?!端|到)")
+_CARRIER = re.compile(r"(?<!不是)(?<!非)(?:中国)?(" + "|".join(_CARRIERS) + r")(?!端|到|数据)")
 _DETAIL = re.compile(
-    r"(?:我|是|用的?|这边|手机|系统|中国|运营商){0,6}(?:"
-    + "|".join((*_DEVICES.values(), *_CARRIERS)) + r")(?:系统|网络|宽带|的)?"
+    r"(?:我|是|在|使?用的?|这边|手机|系统|中国|运营商){0,6}(?:"
+    + "|".join((*_DEVICES.values(), *_CARRIERS, "移动数据")) + r")(?:系统|网络下?|宽带下?|的)?"
+    r"|我?只有(?:手机|电脑)"
 )
 _TRIED = {
     "重启": r"重启(?:过|了|也没用)|已经重启",
@@ -66,12 +72,12 @@ _TRIED = {
 }
 _ACTION = re.compile(r"(?:我|已经?|刚刚?|也|都|,|。){0,4}(?:" + "|".join(_TRIED.values())
                      + r")(?:了|手机|电脑|客户端|订阅){0,3}")
-_RESOLVED = re.compile(r"(?:(?:你好|您好|谢谢|好的)[,。!]*){0,2}(?:问题|我|vpn)?"
+_RESOLVED = re.compile(r"(?:(?:你好|您好|谢谢|好的|嗷嗷)[,。!]*){0,2}(?:问题|我|vpn)?"
                        r"(?:已(?:经)?解决|(?:已(?:经)?|现在|都)?(?:解决了|能用了|可以用?了|恢复正常了?|好了|行了))"
                        r"(?:,?谢谢[您你]?)?[。!~]*")
 _SOCIAL = {"问候", "在线咨询", "AI", "未匹配"}
 _SYMPTOMS = {
-    "节点超时": r"(?:节点|全部|所有|全都|都|测速|延迟)(?:全[部都]?|均|显示|都)?超时",
+    "节点超时": r"(?:连接|节点|全部|所有|全都|都|测速|延迟)(?:全[部都]?|均|显示|都){0,2}(?:超时|timeout)",
     "列表为空": r"没有节点|列表为空|节点列表空白",
     "已连接但无法访问": r"已?连接(?:上|成功)?(?:了|却|但是?|后|也){0,3}(?:没网|打不开|不能上网|无法访问)",
 }
@@ -96,8 +102,11 @@ def _active(session, now):
     if remembered and 0 <= now - remembered.at < CONTEXT_SECONDS:
         return remembered
     topic, stamp = session.get("lastAutoReply", (None, 0))
+    # A solved case stays on manual pause until the deadline, but does not
+    # create a generic "人工跟进" context when that pause ends.
+    resolved = session.get("resolvedRevision") == session.get("manualRevision", 0)
     previous = context_topic(now, topic if topic in _KNOWN else None, stamp,
-                             session.get("manualUntil"), session.get("staffTopic"))
+                             None if resolved else session.get("manualUntil"), session.get("staffTopic"))
     return _Memory(now, previous, previous == "人工已迁移")
 
 
@@ -109,11 +118,46 @@ def _attempts(text):
 
 def is_resolved(content):
     text = compact(content)
-    recovered = (re.search(r"[,。](?:但|但是|不过)?(?:现在|后来|后面|最后|刚才|刚刚)(?:已经?|又|就)?"
+    recovered = (re.search(r"[,。](?:但|但是|不过)?(?:现在|后来|后面|最后(?:一个)?|刚才|刚刚|已经)(?:已经?|又|就)?"
                            r"(?:好了|恢复正常了?|能用了|可以用了|解决了)(?:,?谢谢)?[。!]*$", text)
-                 and re.search(r"导入|节点|连接|重启|登录|试过|试了", text)
+                 and re.search(r"导入|节点|连接|重启|登录|试过|试了|天数|时长|热点|wi[-‐]?fi", text)
                  and not re.search(r"如果|假如|要是|是否|会不会|[?]|退款|扣款|订单|支付|付费|密码|验证码", text))
-    return bool(_RESOLVED.fullmatch(text) or network_resolved(text) or recovered)
+    site_opened = re.fullmatch(r"(?:网站|官网|网址|主站|备用入口)?(?:现在|已经|可以|能){0,2}"
+                               r"(?:打开|进去|访问)了(?:,?谢谢)?[!。]*", text)
+    return bool(_RESOLVED.fullmatch(text) or network_resolved(text) or recovered or site_opened)
+
+
+def observe_paused_turn(session, content):
+    """Close the case without resuming the bot or weakening password redaction."""
+    if session.get("staffTopic") == "人工网络排查" and re.fullmatch(
+        r"(?:(?:你好|您好|请问)[,。!]*)?(?:怎么|如何)(?:用)?(?:手机)?流量导入(?:订阅)?[啊呀呢?。!]*",
+        compact(content),
+    ):
+        session["staffTopic"] = "流量导入追问"
+        return
+    if not is_resolved(content):
+        return
+    session.pop("loginNotice", None)
+    session.pop("handoffReceipt", None)
+    session.pop("lastImageAt", None)
+    session.pop("staffPortal", None)
+    if session.get("staffTopic") != "人工密码核实":
+        session.pop("staffTopic", None)
+        session["resolvedRevision"] = session.get("manualRevision", 0)
+
+
+def duplicate_operator_event(seen, item):
+    """Remember bounded event identities, never message text or personal details."""
+    stamp, fingerprint = item.get("timestamp"), item.get("fingerprint")
+    if stamp is None or fingerprint is None:
+        return False
+    key = (item.get("session_id"), stamp, fingerprint)
+    if key in seen:
+        return True
+    seen[key] = True
+    if len(seen) > 2048:
+        del seen[next(iter(seen))]
+    return False
 
 
 def is_device_detail(text):
@@ -123,6 +167,14 @@ def is_device_detail(text):
 
 
 def _network_answer(text, state):
+    if (state.step in {"连接故障", "网络信息补充", "连接步骤"} and state.symptom != "节点超时"
+            and re.fullmatch(r"(?:(?:全部|所有)节点(?:都)?|节点(?:全部|全都|都))(?:显示)?(?:timeout|超时)", text)):
+        return _TIMEOUT_CHECK
+    if state.step == "网络对照结果" and re.fullmatch(
+        r"(?:已经|都)?[一二两三四五六七八九十\d]{1,3}个?小时了[,。]?(?:还是|仍然)?一直在连接(?:中)?[啊呀。!]*", text
+    ):
+        return Reply("网络复查", "客户端长时间停在连接中，先不用反复重连。工作人员会结合前面的测试结果核实。"
+                     "已发过的截图和设备信息不用重发。", handoff=True)
     if is_device_detail(text):
         if state.step in {"网络信息补充", "排查结果确认", "网络对照结果"}:
             return Reply("资料补充", None, silent=True)
@@ -152,8 +204,36 @@ def _network_answer(text, state):
     return None
 
 
-def _clarify_account(short, previous, answer):
+def _clarify_account(short, previous, answer, *, question=False):
     """A payment, account label or device change can clarify an earlier request."""
+    if previous == "验证码" and re.fullmatch(
+        r"(?:现在)?(?:全部|所有|两个|几个)(?:账号|账户)?都?(?:有|需要|要)(?:双重认证|两步验证)", short
+    ):
+        return Reply("商店验证", "如果是共享下载账号都要求双重认证，请先取消验证，不要继续换号或索取验证码。"
+                     f"付费后请刷新原站 iOS 教程，查看是否有其他下载方式。{UPDATE_NOTICE}"
+                     "若是自己的账号，请用自己的受信任设备验证。")
+    if previous == "旧站权益" and re.fullmatch(
+        r"(?:现在)?(?:变成|换成)了?(?:灵溪|灵犀|兔子冲浪|云猫|萌猫)[,。]?(?:然后)?(?:显示|提示)?"
+        r"(?:本站|这里|新站)?(?:没有我的账号|账号不存在)了?", short
+    ):
+        return Reply("旧站权益", "新站查不到账号，不能据此判断原套餐已失效。请先核对购买邮件里的站点名称。"
+                     "如果需要迁移，请说明原站还能否登录，不要在新站重复付款。")
+    if previous == "旧站权益" and re.fullmatch(
+        r"(?:如果|假如|要是|万一|会不会)?"
+        r"(?:我|在|现在|这个|新站|网站|这里|那边|灵溪|灵犀|兔子冲浪|云猫|萌猫|显示|提示){0,7}"
+        r"(?:注册(?:账[号户])?(?:后|时(?:候)?)?(?:又|显示|提示|说){0,4}(?:注册)?(?:人数|名额)?(?:已经?)?满员?"
+        r"|(?:注册(?:时|后)?(?:提示|显示)?)?(?:已经?)?停止注册)了?(?:[,。]?怎么办|吗)?", short
+    ):
+        if (short.startswith(("如果", "假如", "要是", "万一", "会不会")) or short.endswith("吗")
+                or question and not re.search(r"显示|提示|说|怎么办", short)):
+            return Reply("旧站权益", "您是已经看到新站提示注册已满，还是想确认能否注册？"
+                         "请先核对购买邮件里的原站名称，不用重复付款。")
+        return Reply("原站核实", "新站提示注册已满，先不用再注册或付款。工作人员会核对旧套餐所属网站和可用入口。"
+                     "已经说明过的站点不用重发，请勿发送密码或完整订单。", handoff=True)
+    if (previous in {"人工指导导入", "人工网络排查", "更新订阅"} and answer.topic == "登录排查"
+            and re.fullmatch(r"(?:提示|显示)?账[号户](?:已|已经|被){0,2}锁定了?", short)):
+        return Reply("登录排查", "如果客户端已安装，更新订阅不用重新下载。提示账号锁定的是购买网站、"
+                     "客户端还是 App Store？请先停止重复登录，不要发送账号、密码或验证码。")
     if previous in {"苹果账号", "下载账号入口", "购买后查看"} and answer.topic == "商店登录" and re.fullmatch(
         r"(?:我|老是|一直|总是){0,2}(?:登录?不上|无法登录)(?:外区|美区|海外|苹果|共享)的?(?:账号|账户|id)", short
     ):
@@ -187,11 +267,23 @@ def _clarify_account(short, previous, answer):
             and not re.search(r"如果|假如|要是|打算|没续费|没有续费|没付款|未付款|好了|正常了|能用了|已到账|已解决", short)):
         return Reply("到账核实", "先不要再次付款。请说明订单页面是否显示已支付，以及是套餐没生效，还是生效后仍连不上。"
                      "工作人员会核对订单和使用情况。截图请遮挡支付信息。", handoff=True)
+    if (answer.topic in {"价格", "套餐咨询", "未匹配"} and re.search(r"账单|实付|已付款", short)
+            and re.search(r"(?:购买记录|订单记录|订单列表)(?:里|里面)?(?:什么都没有|没有记录|为空|没找到)", short)):
+        return Reply("订单澄清", "如果已扣款但订单列表为空，先不要重复购买。仅凭金额不能确定套餐周期。"
+                     "请核对订单邮件中的网站和登录邮箱。若仍查不到，只需告诉我记得的站名。")
     if answer.topic in {"价格", "套餐咨询", "未匹配"} and re.fullmatch(
-        r"(?:我|之前|当时){0,3}(?:买|购买|付款)(?:的时候|时)(?:我|记得|好像|应该){1,4}是[\u4e00-\u9fff]{1,10}加速器", short
+        r"(?:我|之前|当时){0,3}(?:买|购买|付款)(?:的时候|时)(?:我|记得|好像|应该){1,4}是[\u4e00-\u9fff]{1,10}加速器"
+        r"(?:,?[a-z0-9._+-]+@[\w.-]+)?", short
     ):
+        if previous == "订单澄清":
+            return Reply("订单澄清", "请先到您记得的站点核对登录邮箱和订单记录。若那里仍没有记录，"
+                         "请只补充账单上的商户名称，方便核对站点。无需重发邮箱或完整付款截图。")
         return Reply("订单澄清", "请先核对购买时的订单邮件和账单里的商户名称。您是要确认在哪个网站购买，"
                      "还是已经找到网站但登录不了？请勿发送完整支付凭证。")
+    if answer.topic in {"价格", "套餐咨询", "未匹配"} and re.fullmatch(
+        r"(?:(?:你好|您好)[,。]?)?我(?:有|想问)购买的?问题(?:要|想)?咨询(?:一下)?", short
+    ):
+        return Reply("购买入口", "您想了解套餐价格和周期、如何购买，还是已经付款遇到问题？如果已扣款，请先别重复支付。")
     if (answer.topic in {"登录排查", "账号切换", "苹果账号", "未匹配"}
             and re.fullmatch(r"(?:你好|您好|这|那|,){0,3}(?:两个|几个|多个|全部)(?:账号|账户)?都(?:显示|提示)?"
                              r"(?:已经|安全|被){0,3}锁定了?,?(?:还有|有没有)(?:别的|其他)账号吗?", short)):
@@ -210,6 +302,25 @@ def _clarify_account(short, previous, answer):
 
 
 def _obstacle_step(short, previous, answer):
+    if (previous in {"下载安装", "下载受阻", "客户端选择", "定位下载"} or "安装包" in short) and re.search(
+        r"(?:下载|安装包|链接|地址).{0,10}(?:打不开|无法打开|失效|404|notfound)", short
+    ) and not re.search(r"订阅|登录|密码|验证码|苹果账号|订单|支付|付款|退款|发票|如果|假如|恢复", short):
+        if re.search(r"404|notfound|已失效|已经失效", short):
+            return Reply("下载地址核实", "安装包页面提示找不到文件，先不用反复下载。请告诉我设备系统和教程里的客户端名称，"
+                         "工作人员会核实下载地址。不要发送带登录信息的链接。", handoff=True)
+        return Reply("下载受阻", "请用系统浏览器重新打开购买网站的对应系统教程，从教程里的下载按钮进入。"
+                     "如果提示文件不存在，请告诉我客户端名称和错误提示，不要从陌生网站下载安装包。")
+    if answer.topic in {"网站入口", "打不开官网"} and re.search(
+        r"谷歌|google|youtube|油管|推特|twitter|chatgpt|百度|所有网站|任何网站|其他网站|第三方网站", short
+    ):
+        return Reply("网页访问排查", "请确认是只有这个网站打不开，还是其他网页也无法访问。"
+                     "请告诉我客户端连接状态和浏览器报错，不需要提供带登录参数的网址。")
+    if previous == "商店搜索" and short in {"苹果", "苹果手机", "ios", "iphone"}:
+        return Reply("商店搜索", "请对照 iOS 教程里的应用全名和开发者，关闭后重新打开 App Store。"
+                     "如果仍搜不到，请只说明商店地区和应用名称。")
+    if previous == "商店登录" and short in {"这是啥原因", "这是什么原因", "为什么会这样", "怎么回事"}:
+        return Reply("商店登录", "仅凭登录失败无法判断原因。请停止重复登录，告诉我提示的是锁定、验证失败还是要求手机验证。"
+                     "请勿发送账号、密码或验证码。")
     if previous == "网络中断" and short in {"用不了", "不能用", "用不成", "无法用"}:
         return Reply("网络信息补充", "请看客户端当前状态。是看不到节点、节点全部超时，还是已经连接但网页打不开？"
                      "已经做过的测试不用重复。")
@@ -242,12 +353,65 @@ def _obstacle_step(short, previous, answer):
     return None
 
 
+DOWNLOAD_LOGIN_CHECK = Reply("登录排查", "请先暂停重试。您是网站登录失败，还是在 App Store 使用下载账号时遇到报错？"
+                             "只需告诉我页面和报错文字，请勿发送账号、密码或验证码。")
+
+
+SHARED_ACCESS = Reply("苹果账号", "付费后可用临时共享账号下载，不会赠送个人 Apple ID。"
+                      f"{UPDATE_NOTICE}使用前刷新教程查看，仅在 App Store 登录，用完退出。")
+
+
 def _account_step(text, previous, answer):
     """Use a specific obstacle to advance the conversation before deduplication."""
     short = text.strip("。!?,啊呀呢哦")
-    clarification = _clarify_account(short, previous, answer)
+    if previous == "登录排查" and answer.topic == "网站密码" and re.fullmatch(
+        r"(?:全部|所有|每个|几个)(?:的?账[号户])?都?(?:显示|提示)(?:需?要|必须)?重置密码", short
+    ):
+        return Reply("登录状态核对", "请先暂停尝试。提示重置密码的是购买网站，还是 App Store？"
+                     "若是教程里的下载账号，请勿自行重置，只告诉我提示出现的位置。不要发密码或验证码。")
+    if previous in {"网站密码", "密码链接排查"} and answer.topic in {"支付失败", "登录排查", "网站密码"} and re.fullmatch(
+        r"(?:否则|不然|因为|现在|我){0,3}(?:登录?不上|登录?不了|无法登录)[,。]?(?:就|所以|导致)?(?:无法|没法|不能)续费", short
+    ):
+        return Reply(previous, "先恢复原网站登录，再续费。请在原注册邮箱里查看最新的重置邮件，"
+                     "包括垃圾箱。若找不到邮件或链接失效，告诉我是哪一种情况即可。不要发送重置链接或密码。")
+    clarification = _clarify_account(short, previous, answer, question=text.endswith("?"))
     if clarification:
         return clarification
+    if previous == "商店登录" and re.fullmatch(
+        r"(?:还?有|有没有)(?:其[他它]|别的|新的)(?:下载|共享|苹果)?(?:账[户号]|id)?吗?", short
+    ):
+        return Reply("下载方式核对", "客服不会在聊天中发送账号。付费后请刷新原站的 iOS 教程，"
+                     f"{UPDATE_NOTICE}若刷新后仍不能登录，只需告诉我 App Store 的报错，不要发密码或验证码。")
+    if re.fullmatch(r"(?:你?们的?|教程里?的?)?(?:美区|外区|海外)(?:苹果|apple)?(?:id|账[号户])"
+                    r"(?:怎么都(?:用不了|登录?不上|不能用)了?|(?:登录?不(?:上|了)|无法登录)了?[,。]?怎么办)", short):
+        return Reply("商店登录", "请先暂停登录。个人 Apple 账号请联系 Apple 支持。若是下载账号，付费后刷新原站 iOS 教程。"
+                     f"{UPDATE_NOTICE}请仅在 App Store 登录。具体提示锁定、验证失败，还是其他错误？不要发送密码或验证码。")
+    if previous == "下载方式核对" and re.fullmatch(
+        r"(?:我|我这边|换了|换的|换了一个|换了个|这个|那个|另一个|新的|账号|账户|id){0,5}[,。]?"
+        r"(?:也|还|还是|仍然|依然)?(?:登录?不(?:了|上|进去)|无法登录|登录失败)了?(?:[,。]?怎么办)?", short
+    ):
+        # A request for another account doesn't prove a login was tried.
+        # Only the delivery history can establish that earlier login guidance was sent.
+        return DOWNLOAD_LOGIN_CHECK
+    if previous in APPLE_TOPICS and re.fullmatch(
+        r"(?:之前|刚才)?(?:教程里|你们?(?:提供|发给我?|给我?)?|之前|刚才)的?(?:这些|这几[个组]|这两[个组]|(?=.{1,8}都))"
+        r"(?:下载|苹果|共享)?账[号户]"
+        r"(?:好像|似乎|全都|都|是|已经?|又){0,4}被?(?:封|封禁|锁定|禁用|锁)了?", short
+    ):
+        return Reply("登录复查", "请先暂停登录，不用继续换账号。我会请工作人员核实这些账号的状态。"
+                     "只需补充提示出现的页面和报错文字，请勿发送账号、密码或验证码。", handoff=True)
+    if previous in APPLE_TOPICS and short == "苹果":
+        return Reply("确认或补充", None, silent=True)
+    if re.fullmatch(r"(?:我|那|请问)?(?:买完|买了|购买|充值|付款|付费)(?:套餐)?(?:以后|之后|后)?"
+                    r"(?:就|也|会|能|可以){0,3}(?:送|赠送|提供)(?:一个)?共享(?:苹果|apple)(?:id|账[号户])吗", short):
+        return SHARED_ACCESS
+    if previous in APPLE_TOPICS and re.fullmatch(
+        r"(?:那|我|是|应该|要|需要|下载时|下载|登录|用){0,5}(?:我?自己的?|个人的?)(?:appleid|苹果id|账号)?"
+        r"还是(?:用|登录)?(?:教程里的?|共享的?|你们的)(?:appleid|苹果id|账号)?"
+        r"|(?:我|可以|能不能|能|要|需要|这个账号|共享账号){1,5}(?:在|登在|登录到|登录在|登录)?"
+        r"(?:系统设置|设置|手机设置|icloud)(?:里|里面)?(?:登录)?吗?", short
+    ):
+        return STORE_LOCATION
     if answer.topic in {"账号切换", "登录排查", "苹果账号", "未匹配"} and re.fullmatch(
         r"(?:全部|所有|每个)(?:的)?账[号户]都(?:显示|提示)(?:这个|这样)", short
     ):
@@ -269,6 +433,11 @@ def _account_step(text, previous, answer):
     ):
         return Reply(previous, "已付费就先不用再买。请确认是原购买网站登录失败，还是下载应用时商店登录失败？"
                      "只需告诉我页面名称和错误提示，不要提供账号、密码或验证码。")
+    if previous == "网站密码" and re.fullmatch(
+        r"(?:我|请问|那|网站|登录后){0,3}(?:在哪(?:里|儿)?(?:可以)?(?:修改|改|重置)密码|(?:修改|改|重置)密码(?:的入口)?在哪(?:里|儿)?)", short
+    ):
+        return Reply("网站密码", "若无法登录，请在原网站登录页点「忘记密码」。如果已登录，"
+                     "请先查看个人中心的账号设置。没有修改入口时只需说页面名称，不要发密码或重置链接。")
     if previous == "网站密码" and answer.topic == "网站密码" and re.search(r"忘记?.{0,8}密码|密码忘", short):
         return Reply("网站密码", "现在卡在哪一步？是没收到邮件、重置链接打不开，还是重置后仍无法登录？"
                      "只需说明提示文字，不要发送密码、验证码或重置链接。")
@@ -301,8 +470,9 @@ def _account_step(text, previous, answer):
     ) and not re.search(r"如果|打算|要是|手机流量|恢复了|怎么办理|还没转|还没迁移|密码|退款|发票|订单|验证码", short):
         return Reply("迁移后流量核实", "先不用重复购买。请说明新站套餐页显示的剩余流量，"
                      "工作人员会核对迁移记录。若已提供相关信息就不用再发。", handoff=True)
-    if previous in APPLE_TOPICS and re.fullmatch(
-        r"(?:ios)?(?:appstore|苹果商店|苹果|apple)(?:id|账[户号])(?:一直|都|显示|提示){0,3}异常了?", short
+    store_named = re.match(r"(?:i?os)?(?:appstore|苹果商店)", short)
+    if (previous in APPLE_TOPICS or store_named and answer.topic == "苹果账号") and re.fullmatch(
+        r"(?:i?os)?(?:appstore|苹果商店|苹果|apple)(?:id|账[户号])(?:一直|都|显示|提示){0,3}异常了?", short
     ):
         if previous == "商店登录":
             return STORE_REVIEW
@@ -335,6 +505,45 @@ def _account_step(text, previous, answer):
     return None
 
 
+def _clarify_active_plan(text, state):
+    """A remaining term can qualify a fault without contradicting a billing notice."""
+    short = text.strip("。!?啊呀呢哦,~…")
+    if state.step in {None, "问候", "在线咨询"}:
+        symptom = r"(?:为什么|怎么|为啥)?(?:突然|现在|就)?(?:不行|不能用|用不了|无法使用|连不上)了?"
+        term = r"(?:我|我的|套餐|会员){0,3}还没(?:有)?(?:过期|到期)"
+        gap = r"[啊呀呢哦,。!?]{0,5}"
+        if re.fullmatch(symptom + gap + term + "|" + term + gap + symptom, short):
+            return Reply("过期对象确认", "先不用重复付款。请核对原网站的套餐有效期和剩余流量。"
+                         "是网站提示已过期、客户端更新订阅报错，还是节点连不上？只需告诉我卡在哪一步。")
+    # A known platform gives us a concrete diagnostic question. Don't override
+    # an actual renewal reminder or reopen previously attempted troubleshooting.
+    if (state.step == "连接故障" and state.device and not state.attempts and not state.symptom
+            and re.fullmatch(r"(?:但是|可是)?(?:我看|我)?(?:不是)?还(?:有|剩)[一二两三四五六七八九十百\d]{1,4}天吗?", short)):
+        return Reply("网络信息补充", "请先核对剩余天数对应的是套餐到期日还是流量重置日，先不用再付款。"
+                     f"若套餐和剩余流量都正常，{state.device} 客户端是没有节点、测速超时，还是显示已连接却打不开网页？")
+    return None
+
+
+def _staff_request(previous, text):
+    """Keep explicit requests, but don't ask for unrelated order or account data."""
+    if not re.fullmatch(r"(?:请|麻烦|帮我)?(?:转接?)?人工(?:客服|服务)?(?:在吗|呢)?[。!?]*"
+                        r"|(?:请|麻烦)?你们尽快回复我[。!?]*", text):
+        return None
+    if previous in {"网站密码", "密码链接排查"}:
+        message = "我会请工作人员跟进密码找回问题。请勿发送密码、验证码或重置链接。"
+    elif previous in {"商店登录", "下载账号入口", "下载方式核对"}:
+        message = "我会请工作人员跟进刚才的下载账号问题。已提供的提示不用重发，请勿发送密码或验证码。"
+    elif previous in {"更新订阅", "导入失败", "导入状态核对", "订阅操作"}:
+        message = "我会请工作人员跟进订阅导入和更新问题。已发过的资料不用重发，请勿发送订阅链接或二维码。"
+    elif previous == "服务范围":
+        message = "我会请工作人员确认能否提供您咨询的定制服务和相应费用。确认前先不用购买。"
+    elif previous in {"线路范围", "网页访问排查", "速度与选线", "网络对照结果"}:
+        message = "我会请工作人员跟进刚才的网络问题。已提供的测试结果和截图不用重发。"
+    else:
+        return None
+    return Reply("人工", message, handoff=True)
+
+
 def decide_turn(content, session, rules, now):
     """Read the current state without reserving a reply or changing its TTL."""
     state = _active(session, now)
@@ -344,6 +553,62 @@ def decide_turn(content, session, rules, now):
     text = compact(content)
     if quoted_reply(content):
         return Reply("待核实", None, silent=True)
+    if re.fullmatch(r"(?:请问|你们|公司|这边){0,4}(?:有没有|有|提供|支持|能否)(?:单独搭建?|专用|独立)"
+                    r"(?:的?节点|线路)(?:服务)?吗?[。!?]*", text):
+        return Reply("服务范围", "单独搭建节点属于定制需求。现有套餐说明无法确认能否提供，"
+                     "可回复「人工」咨询支持范围和费用，确认前先不用购买。")
+    if answer.topic == "人工":
+        request = _staff_request(state.step, text)
+        if request:
+            return request
+    if answer.topic == "未匹配" and re.fullmatch(
+        r"(?:还是|依然|仍然)(?:这个样子|这样|一样)(?:啊|呀)?[,。?]*(?:怎么回事儿?|怎么办|什么原因)(?:呢|啊)?[。?!]*", text
+    ):
+        if image:
+            return Reply("截图核实", "我会请工作人员对照刚才的截图查看。请只补充出错的步骤，不用再发图。", handoff=True)
+        return Reply("问题澄清", "您说的情况还出现在同一步吗？请告诉我是导入失败、一直重连，还是某个应用打不开。"
+                     "如果已经发过截图，不用重发，也不要发送账号或订阅链接。")
+    if (answer.topic == "催办" and re.fullmatch(r"回复[。!?]*", text) and not image
+            and not session.get("lastAutoReply") and not session.get("manualRevision")):
+        return Reply("问题澄清", "您好，请直接留言说明需要处理的问题。如果需要工作人员接手，请回复「人工」。")
+    if answer.handoff:
+        clarify = before_handoff(answer, text, state, image)
+        if clarify:
+            return clarify
+    result = clarification_result(state.step, text, answer)
+    if result:
+        return result
+    if (state.step == "验证码" and answer.topic in {"账号确认", "未匹配"}
+            and re.fullmatch(r"就?是?这[个一]账[号户][。!]*", text)):
+        # The preceding verification prompt already asked where the code was requested.
+        return Reply("资料补充", None, silent=True)
+    if answer.topic in {"导入复查", "排查后核实", "网络复查", "权益核实"} and is_resolved(content):
+        return Reply("确认或致谢", None, silent=True)
+    if (answer.topic == "网络中断" and state.step == "人工跟进"
+            and re.search(r"(?:还是|依然|仍然).{0,5}(?:很差|很慢|很卡)|一直在连接", text)):
+        return Reply("网络对照结果", "现在是客户端一直停在「连接中」，还是连上后网速慢？"
+                     "请说一下换节点后的结果，已经试过的步骤不用重做。")
+    if (answer.topic == "未匹配" and state.step is None and not session.get("lastAutoReply")
+            and "manualUntil" in session and now - session["manualUntil"] >= STAFF_REQUEST_SECONDS
+            and session.get("resolvedRevision") != session.get("manualRevision", 0)
+            and re.fullmatch(r"(?:也|还是|依然|仍然)(?:不行|没用)[啊呀。!…]*", text)):
+        return Reply("问题澄清", "请问现在卡在哪一步？是网站打不开、账号登录失败，还是客户端导入或连接失败？"
+                     "只需告诉我当前提示，不要发送密码、验证码或订阅链接。")
+    if answer.topic == "人工" and state.step in {"登录排查", "登录状态核对", "商店报错确认", "多账号确认"} and re.fullmatch(
+        r"(?:唉|你好|请|麻烦|转接?|,){0,4}人工(?:客服)?(?:在否|下班了吗|在吗)?[。!?]*", text
+    ):
+        return Reply("人工", "我会请工作人员核实刚才的登录问题。已提供过的报错不用重发，请勿发送密码或验证码。", handoff=True)
+    if answer.topic == "人工" and state.step == "人工跟进" and not re.search(r"电话|热线|微信|是人工|骂人|辱骂", text):
+        return Reply("人工", "收到，我会提醒工作人员查看之前的问题。已经提供的资料不用重发。", handoff=True)
+    if answer.topic == "人工" and state.step == "人工网络排查" and re.fullmatch(r"(?:转接?)?人工(?:客服)?[。!]*", text):
+        return Reply("人工", "我会提醒工作人员继续跟进之前的网络排查。已发过的测试结果和截图不用重发。", handoff=True)
+    if answer.topic == "人工" and state.step in {"启动排查", "安装后打不开", "电脑启动"} and re.fullmatch(
+        r"(?:转接?)?人工(?:客服)?[。!]*", text
+    ):
+        return Reply("人工", "我会请工作人员继续查看客户端启动问题，已经提供的设备信息和截图不用重发。", handoff=True)
+    if answer.topic == "截图核实" and image and state.step in {"导入失败", "热点导入", "导入状态核对"}:
+        return Reply("截图核实", "已收到截图，我会请工作人员对照导入步骤查看报错。"
+                     "不用重复发图，请勿发送订阅地址或二维码。", handoff=True)
     if answer.topic == "商店复查":
         if is_resolved(content):
             return Reply("确认或致谢", None, silent=True)
@@ -352,16 +617,38 @@ def decide_turn(content, session, rules, now):
         ):
             return Reply("商店登录", "如果教程里的下载账号无法登录，请先停止重复尝试。"
                          f"{TUTORIAL_STEPS}{UPDATE_NOTICE}只在 App Store 使用，不要登录系统设置。")
+        if state.step == "商店登录" and re.fullmatch(
+            r"(?:还是|一直)?(?:登录?不了|登录?不上|无法登录),?还有(?:其他|别的|新的)账[号户]吗[?。!]*", text
+        ):
+            return Reply("商店复查", "请先停止反复登录。我会请工作人员核实下载账号状态。"
+                         "请只补充打码后的 App Store 报错，不要发账号、密码或验证码。", handoff=True)
+    if answer.topic == "到期争议" and not image:
+        clarification = _clarify_active_plan(text, state)
+        if clarification:
+            return clarification
     if (answer.topic == "到期争议" and state.step == "导入状态核对"
             and re.fullmatch(r"(?:我|我的)?(?:会员|套餐)(?:还)?没(?:有)?到期[呀啊吧。!]*", text)):
         return Reply("导入状态核对", "先不用续费。请回到客户端的订阅或配置列表，看原订阅是否还在。"
                      "如果还在，先点更新，无需另外扫码。")
+    if answer.topic == "到期争议" and state.step in {"连接故障", "网络中断", "卡", "速度与选线"}:
+        return Reply("到期争议", "请先不要重复付款。仅凭连接异常无法判断套餐是否到期，工作人员会同时核实套餐和线路。"
+                     "如果还未说明，请告诉我所用的网络运营商和客户端报错，截图请遮挡账号和订阅地址。", handoff=True)
     if answer.topic == "商店复查" and re.fullmatch(
         r"(?:好的?|还有|另外|另|,|还没用完){0,5}(?:一|另一个)?(?:个)?(?:设备|手机|电脑)(?:也)?"
         r"(?:登录不上|登不上|无法登录|登录不了)了?[!?。]*", text
     ):
         return Reply("登录排查", "另一台设备无法登录的是购买网站、客户端还是 App Store？"
                      "请只告诉我设备系统和错误提示，不要发送密码或验证码。")
+    if answer.topic in {"在线咨询", "问候"} and re.fullmatch(r"(?:hello|hi|在吗)[?!。]*", text):
+        # A delayed nudge after troubleshooting does not mean the remedy failed.
+        last, sent = session.get("lastAutoReply", (None, 0))
+        if (state.step == "流量导入追问"
+                and 0 <= now - session.get("manualUntil", 0) < STAFF_FOLLOW_UP_SECONDS):
+            return Reply("热点导入", "刚才问的流量导入，手机上请先开启移动数据、断开 Wi-Fi，再回原网站按教程导入。"
+                         "电脑可连接手机热点。会消耗手机流量，不要发送订阅链接。")
+        if not state.step and last == "网络信息补充" and 0 <= now - sent < STAFF_FOLLOW_UP_SECONDS:
+            return Reply("网络信息补充", "在的，刚才的网络问题解决了吗？如果仍有问题，"
+                         "只需告诉我卡在导入、连接还是访问网页这一步，不要发订阅链接。")
     if answer.topic in {"问候", "在线咨询"} and state.step:
         if re.fullmatch(r"[?。!,.…]+", text):
             return Reply("待核实", None, silent=True)
@@ -375,7 +662,7 @@ def decide_turn(content, session, rules, now):
         return Reply("确认或致谢", None, silent=True)
     answer = (_account_step(text, state.step, answer)
               or _obstacle_step(text.strip("。!?,啊呀呢哦"), state.step, answer)
-              or install_followup(text, state.step, answer)
+              or install_followup(text, state.step, answer, state.device)
               or network_followup(text, state.step, answer) or answer)
     if answer.handoff or answer.silent:
         return answer
@@ -413,13 +700,15 @@ def _with_facts(prior, text):
 def remember_turn(session, content, decision, now, repeat=False):
     """Record a completed turn. Brief acknowledgements never extend a topic's TTL."""
     step = decision.topic
+    if step not in {"问候", "在线咨询", "地区补充", "确认或补充", "确认或致谢", "打开异常"} or is_resolved(content):
+        session.pop("staffPortal", None)
     if step in {"敏感资料", "正文不可用"} or step in _SOCIAL or decision.handoff:
         return
     text = compact(content)
     if decision.silent and (is_resolved(content) or
                             step == "确认或致谢" and any(is_resolved(line) for line in content.splitlines())):
         # A later issue starts fresh even if the previous answer is on cooldown.
-        for key in ("dialogue", "lastAutoReply", "recentReplies", "lastMissAt", "lastImageAt"):
+        for key in ("dialogue", "lastAutoReply", "recentReplies", "lastMissAt", "lastImageAt", "loginNotice", "handoffReceipt"):
             session.pop(key, None)
         if session.get("manualUntil", 0) <= now:
             session.pop("staffTopic", None)
@@ -430,11 +719,18 @@ def remember_turn(session, content, decision, now, repeat=False):
     if decision.silent:
         if step == "确认或补充" and payment_context_at(content, now, None) is not None:
             session["lastPaymentAt"] = now
-        if step != "资料补充" or previous.step not in _SETUP or not is_device_detail(content):
+        if step != "资料补充" or previous.step not in _SETUP:
             return
+        # A contact and a device can arrive together. Discard the entire
+        # contact field before extracting facts (even "mac" can be an alias).
+        detail = re.sub(r"^\s*\S+@\S+\s+", "", content) if previous.step in NETWORK_TOPICS else content
+        if not is_device_detail(detail):
+            return
+        text = compact(detail)
         step = previous.step
     if step not in _SETUP:
-        session["dialogue"] = _Memory(at, step if step in _KNOWN else None)
+        entry = (decision.site, decision.sent) if isinstance(decision, EntryReply) else None
+        session["dialogue"] = _Memory(at, step if step in _KNOWN else None, entry=entry)
         return
     prior = previous if previous.step in _SETUP else _Memory(now)
     new_site = step == "迁移后导入" or (prior.new_site and not _old_site(text))
